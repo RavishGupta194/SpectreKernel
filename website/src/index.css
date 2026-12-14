@@ -1,0 +1,96 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer utilities {
+  .glow-border {
+    box-shadow: 0 0 15px rgba(0, 240, 255, 0.15);
+  }
+  .alert-glow {
+    box-shadow: 0 0 20px rgba(255, 0, 85, 0.3);
+  }
+}
+
+/* Custom scrollbar for dark cyberpunk aesthetic */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0a0d14;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #00f0ff;
+}
+
+/* Viewport Eye-Zoom 3D Entrance (Pure GPU Hardware-Accelerated 60fps Scale/Z-Depth) */
+@keyframes eyeZoomEntrance {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 650px) scale(2.4);
+  }
+  15% {
+    opacity: 1;
+  }
+  70% {
+    transform: translate3d(0, 0, -16px) scale(0.98);
+  }
+  88% {
+    transform: translate3d(0, 0, 4px) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-eye-zoom-1 {
+  animation: eyeZoomEntrance 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.05s forwards;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.animate-eye-zoom-2 {
+  animation: eyeZoomEntrance 1.7s cubic-bezier(0.16, 1, 0.3, 1) 0.2s forwards;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.animate-eye-zoom-3 {
+  animation: eyeZoomEntrance 1.8s cubic-bezier(0.16, 1, 0.3, 1) 0.35s forwards;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.animate-eye-zoom-4 {
+  animation: eyeZoomEntrance 1.9s cubic-bezier(0.16, 1, 0.3, 1) 0.5s forwards;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+/* ⚡ Active Arc Laser Beam Pulse Animations */
+@keyframes laserPulseFlow {
+  0% {
+    stroke-dashoffset: 1400;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-laser-beam {
+  stroke-dasharray: 260 800;
+  animation: laserPulseFlow 2.2s linear infinite;
+  will-change: stroke-dashoffset;
+}
+
+
+
+
+
+
+
