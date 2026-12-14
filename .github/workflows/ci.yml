@@ -2,9 +2,9 @@ name: SpectreKernel CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, v2.0 ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, v2.0 ]
 
 jobs:
   python-verification:
@@ -28,6 +28,7 @@ jobs:
 
       - name: Run deterministic verification suites
         run: |
+          python tests/test_device_trust.py
           python tests/run_verification_suite.py
           python tests/test_fim_tamper.py
           python tests/test_ransomware.py

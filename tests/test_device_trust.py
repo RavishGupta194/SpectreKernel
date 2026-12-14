@@ -9,8 +9,10 @@ persistent block decisions, and live Windows Raw Input monitor startup.
 """
 
 import os
+import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -341,6 +343,107 @@ def test_live_windows_raw_input_monitor():
         )
 
 
+def test_whitebox_edge_cases_and_concurrency():
+    # 1. Edge-case / malformed inputs
+    edge_ok = (
+        raw_path_to_instance_id("") == ""
+        and raw_path_to_instance_id(r"ACPI\MSFT0001\0") == r"ACPI\MSFT0001\0"
+        and extract_vid_pid("") == (None, None)
+        and extract_vid_pid("VID_ZZZZ&PID_1234") == (None, None)
+        and classify_transport([r"ROOT\RDP_KBD\0000"]) == "VIRTUAL"
+        and classify_transport([r"ROOT\UNKNOWN_VIRTUAL\0000"]) == "EXTERNAL_UNKNOWN"
+        and classify_transport([r"BTHENUM\DEV_112233445566\7&1", r"USB\VID_8087&PID_0029\5&1", r"PCI\VEN_8086"]) == "BLUETOOTH"
+        and classify_transport([r"USB\VID_1234&PID_5678\5&1", r"PCI\VEN_8086"]) == "USB"
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        corrupt_path = os.path.join(td, "corrupt.json")
+        with open(corrupt_path, "w", encoding="utf-8") as f:
+            f.write("{NOT VALID JSON")
+        corrupt_store = TrustedDeviceStore(corrupt_path)
+        corrupt_ok = (corrupt_store.devices == {})
+
+        invalid_raised = False
+        try:
+            corrupt_store.set_decision(
+                DeviceDescriptor(instance_id="HID\\TEST\\1", device_kind="KEYBOARD", transport="USB"),
+                "INVALID_MODE",
+            )
+        except ValueError:
+            invalid_raised = True
+
+        # 2. Multi-threaded concurrency hammer test
+        mon = HardwareTrustMonitor(store=corrupt_store, auto_pnp_disable=False)
+        errors = []
+
+        def worker(i):
+            try:
+                d = DeviceDescriptor(
+                    instance_id=f"HID\\VID_1000&PID_{i % 5:04X}\\{i}",
+                    device_kind="KEYBOARD",
+                    transport="USB",
+                    vid="1000",
+                    pid=f"{i % 5:04X}",
+                    h_device=10000 + i,
+                )
+                with mon._lock:
+                    mon.handle_map[10000 + i] = d
+                    mon.untrusted_handles.add(10000 + i)
+                _ = mon.is_lockdown_active()
+                _ = mon.is_handle_trusted(10000 + i)
+                _ = mon.is_instance_present_or_quarantined(d)
+                mon.apply_user_decision(d, allow=(i % 2 == 0), persist=(i % 3 == 0))
+                mon._process_raw_removal(10000 + i)
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(worker, range(80)))
+
+        return log_test(
+            "White-Box Edge Cases, Corrupt JSON & Concurrency",
+            edge_ok and corrupt_ok and invalid_raised and (len(errors) == 0),
+            f"edges={edge_ok}, corrupt_fail_closed={corrupt_ok}, invalid_reject={invalid_raised}, thread_errors={len(errors)}",
+        )
+
+
+def test_blackbox_cli_and_background_modes():
+    # CLI --list works cross-platform
+    cli_res = subprocess.run(
+        [sys.executable, os.path.join(PROJECT_ROOT, "windows_agent", "device_trust.py"), "--list"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    cli_ok = (cli_res.returncode == 0) and ("SpectreKernel Device Trust Store" in cli_res.stdout)
+
+    if not IS_WINDOWS:
+        return log_test(
+            "Black-Box CLI & Background Mode",
+            cli_ok,
+            f"CLI --list RC={cli_res.returncode} (Win32 pythonw test skipped on Linux)",
+        )
+
+    help_res = subprocess.run(
+        [sys.executable, os.path.join(PROJECT_ROOT, "windows_agent", "spectre_badusb_shield.py"), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    status_res = subprocess.run(
+        [sys.executable, os.path.join(PROJECT_ROOT, "windows_agent", "spectre_badusb_shield.py"), "--status"],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    ok = cli_ok and (help_res.returncode == 0) and (status_res.returncode == 0)
+    return log_test(
+        "Black-Box CLI, Help & Service Status",
+        ok,
+        f"list_rc={cli_res.returncode}, help_rc={help_res.returncode}, status_rc={status_res.returncode}",
+    )
+
+
 def main():
     print("========================================================================")
     print(" 🛡️ SPECTREKERNEL v2.0 HARDWARE DEVICE TRUST TEST SUITE")
@@ -350,8 +453,10 @@ def main():
     r3 = test_allowlist_never_autoadmits_and_handles_bt_reconnect()
     r4 = test_session_allow_and_quarantine_state()
     r5 = test_live_windows_raw_input_monitor()
+    r6 = test_whitebox_edge_cases_and_concurrency()
+    r7 = test_blackbox_cli_and_background_modes()
     print("========================================================================")
-    all_ok = r1 and r2 and r3 and r4 and r5
+    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7
     print(" ✅ ALL HARDWARE TRUST TESTS PASSED" if all_ok else " ❌ HARDWARE TRUST TESTS FAILED")
     sys.exit(0 if all_ok else 1)
 

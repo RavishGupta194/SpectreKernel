@@ -769,7 +769,9 @@ class HardwareTrustMonitor:
             self.known_net_ids = current_ids
 
         for net_desc in current_adapters:
-            if net_desc.instance_id not in self._prompted_instances:
+            with self._lock:
+                already_prompted = net_desc.instance_id in self._prompted_instances
+            if not already_prompted:
                 status = self._effective_status(net_desc)
                 if status in ("UNTRUSTED", "BLOCKED"):
                     self._handle_untrusted_found(net_desc, status)
