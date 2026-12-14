@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""
+SpectreKernel v2.0 - Hardware Device Trust Verification Tests
+=============================================================
+Verifies transport classification (INTERNAL vs USB vs BLUETOOTH), VID/PID
+parsing for USB and BLE GATT devices, strict non-auto-trust allowlist behavior,
+Bluetooth sleep/reconnect matching, VID/PID clone detection, session allow vs
+persistent block decisions, and live Windows Raw Input monitor startup.
+"""
+
+import os
+import sys
+import tempfile
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "windows_agent"))
+
+from device_trust import (
+    DeviceDescriptor,
+    HardwareTrustMonitor,
+    TrustedDeviceStore,
+    classify_transport,
+    enumerate_raw_keyboards,
+    extract_bt_identity,
+    extract_usb_parent_id,
+    extract_vid_pid,
+    raw_path_to_instance_id,
+)
+
+IS_WINDOWS = sys.platform.startswith("win")
+
+
+def log_test(name, passed, detail=""):
+    badge = "✅ PASS" if passed else "❌ FAIL"
+    print(f"[{badge}] {name:<48} | {detail}")
+    return passed
+
+
+def test_raw_path_and_vid_pid_parsing():
+    usb_raw = r"\\?\HID#VID_046D&PID_C52B&MI_00#7&1A2B3C&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+    inst = raw_path_to_instance_id(usb_raw)
+    vid, pid = extract_vid_pid(inst)
+
+    ble_id = r"BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02046D_PID&B369_REV&0012_E45F01ABCDEF\8&1234&0&0011"
+    bt_vid, bt_pid = extract_vid_pid(ble_id)
+
+    ok = (
+        inst == r"HID\VID_046D&PID_C52B&MI_00\7&1A2B3C&0&0000"
+        and (vid, pid) == ("046D", "C52B")
+        and (bt_vid, bt_pid) == ("046D", "B369")
+    )
+    return log_test(
+        "Raw Path & USB/BLE VID:PID Parsing",
+        ok,
+        f"USB=({vid},{pid}) BLE=({bt_vid},{bt_pid})",
+    )
+
+
+def test_transport_classification_chains():
+    internal_ps2 = (
+        r"ACPI\MSFT0001\4&36A3667A&0",
+        r"PCI\VEN_8086&DEV_7E02\3&11583659&0&F8",
+        r"ACPI\PNP0A08\0",
+    )
+    internal_i2c_touchpad = (
+        r"HID\PIXA3835&COL04\5&18DBB55E&0&0003",
+        r"ACPI\PIXA3835\4&47908CE&0",
+        r"PCI\VEN_8086&DEV_7E78\3&11583659&0&A8",
+    )
+    internal_buttons = (
+        r"HID\CONVERTEDDEVICE&COL01\5&2F33E419&0&0000",
+        r"BUTTONCONVERTER\CONVERTEDDEVICE\4&1525187F&0",
+        r"ACPI\INTC1077\2&DABA3FF&0",
+    )
+    usb_dongle = (
+        r"HID\VID_046D&PID_C52B&MI_00\7&1A2B3C&0&0000",
+        r"USB\VID_046D&PID_C52B\5&23278CE3&0&6",
+        r"USB\ROOT_HUB30\4&5BBEE81&0&0",
+    )
+    bt_classic = (
+        r"HID\{00001124-0000-1000-8000-00805F9B34FB}&VID_05AC&PID_026C\8&112233",
+        r"BTHENUM\DEV_AABBCCDDEEFF\7&998877",
+    )
+    bt_le = (
+        r"HID\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02046D_PID&B369\9&11",
+        r"BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02046D_PID&B369_E45F01ABCDEF\8&1",
+    )
+
+    ok = (
+        classify_transport(internal_ps2) == "INTERNAL"
+        and classify_transport(internal_i2c_touchpad) == "INTERNAL"
+        and classify_transport(internal_buttons) == "INTERNAL"
+        and classify_transport(usb_dongle) == "USB"
+        and classify_transport(bt_classic) == "BLUETOOTH"
+        and classify_transport(bt_le) == "BLUETOOTH"
+        and classify_transport(()) == "EXTERNAL_UNKNOWN"
+        and extract_usb_parent_id(usb_dongle) == r"USB\VID_046D&PID_C52B\5&23278CE3&0&6"
+        and extract_bt_identity(bt_classic) == r"BTHENUM\DEV_AABBCCDDEEFF\7&998877"
+    )
+    return log_test(
+        "Internal vs USB/Dongle/BT Bus Classification",
+        ok,
+        "Built-in PS2/I2C/Buttons=INTERNAL | Dongle=USB | Classic/BLE=BLUETOOTH",
+    )
+
+
+def test_allowlist_never_autoadmits_and_handles_bt_reconnect():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store_path = os.path.join(tmpdir, "trusted_devices.json")
+        store = TrustedDeviceStore(store_path)
+
+        internal_kbd = DeviceDescriptor(
+            instance_id=r"ACPI\MSFT0001\4&36A3667A&0",
+            device_kind="KEYBOARD",
+            transport="INTERNAL",
+            friendly_name="Standard PS/2 Keyboard",
+        )
+        rogue_ducky = DeviceDescriptor(
+            instance_id=r"HID\VID_05AC&PID_021E\6&9999&0&0000",
+            device_kind="KEYBOARD",
+            transport="USB",
+            vid="05AC",
+            pid="021E",
+            friendly_name="Unknown USB Keyboard",
+            usb_parent_id=r"USB\VID_05AC&PID_021E\5&9999&0&2",
+        )
+        legit_dongle = DeviceDescriptor(
+            instance_id=r"HID\VID_046D&PID_C52B&MI_00\7&1111&0&0000",
+            device_kind="KEYBOARD",
+            transport="USB",
+            vid="046D",
+            pid="C52B",
+            friendly_name="Logitech Unifying Receiver",
+            usb_parent_id=r"USB\VID_046D&PID_C52B\5&1111&0&1",
+        )
+        cloned_dongle_port2 = DeviceDescriptor(
+            instance_id=r"HID\VID_046D&PID_C52B&MI_00\7&2222&0&0000",
+            device_kind="KEYBOARD",
+            transport="USB",
+            vid="046D",
+            pid="C52B",
+            friendly_name="Spoofed USB Receiver",
+            usb_parent_id=r"USB\VID_046D&PID_C52B\5&2222&0&4",
+        )
+        bt_kbd = DeviceDescriptor(
+            instance_id=r"HID\{00001124-0000-1000-8000-00805F9B34FB}\8&AAA&0&0000",
+            device_kind="KEYBOARD",
+            transport="BLUETOOTH",
+            vid="046D",
+            pid="B369",
+            friendly_name="Logitech MX Keys",
+            bt_identity=r"BTHENUM\DEV_E45F01ABCDEF\7&11",
+        )
+        bt_kbd_after_sleep = DeviceDescriptor(
+            instance_id=r"HID\{00001124-0000-1000-8000-00805F9B34FB}\8&BBB&0&0000",
+            device_kind="KEYBOARD",
+            transport="BLUETOOTH",
+            vid="046D",
+            pid="B369",
+            friendly_name="Logitech MX Keys",
+            bt_identity=r"BTHENUM\DEV_E45F01ABCDEF\7&11",
+        )
+
+        # Before enrollment, only INTERNAL is trusted; external devices are UNTRUSTED
+        pre_ok = (
+            store.evaluate_device(internal_kbd) == "ALLOW_INTERNAL"
+            and store.evaluate_device(rogue_ducky) == "UNTRUSTED"
+            and store.evaluate_device(legit_dongle) == "UNTRUSTED"
+            and store.evaluate_device(bt_kbd) == "UNTRUSTED"
+        )
+
+        # Enroll legit dongle and BT keyboard, block rogue ducky, reload from disk
+        store.set_decision(legit_dongle, "ALLOW")
+        store.set_decision(bt_kbd, "ALLOW")
+        store.set_decision(rogue_ducky, "BLOCK")
+
+        reloaded = TrustedDeviceStore(store_path)
+        post_ok = (
+            reloaded.evaluate_device(legit_dongle) == "ALLOW_ENROLLED"
+            and reloaded.evaluate_device(bt_kbd_after_sleep) == "ALLOW_ENROLLED"
+            and reloaded.evaluate_device(rogue_ducky) == "BLOCKED"
+            and reloaded.evaluate_device(cloned_dongle_port2) == "UNTRUSTED"
+            and reloaded.has_vid_pid_clone_risk(cloned_dongle_port2) is True
+        )
+
+        return log_test(
+            "Explicit Allowlist, BT Wake & Clone Detection",
+            pre_ok and post_ok,
+            "No external auto-trust; BT wake matched; cloned VID:PID flagged",
+        )
+
+
+def test_session_allow_and_quarantine_state():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = TrustedDeviceStore(os.path.join(tmpdir, "trusted_devices.json"))
+        mon = HardwareTrustMonitor(store=store, auto_pnp_disable=False)
+
+        unknown_usb = DeviceDescriptor(
+            instance_id=r"HID\VID_1234&PID_5678\6&100&0&0000",
+            device_kind="KEYBOARD",
+            transport="USB",
+            vid="1234",
+            pid="5678",
+            h_device=999001,
+        )
+
+        mon.untrusted_handles.add(999001)
+        mon.handle_map[999001] = unknown_usb
+        locked_initially = mon.is_lockdown_active() and (not mon.is_handle_trusted(999001))
+
+        # Allow for session only -> should unlock handle & persist nothing to disk
+        mon.apply_user_decision(unknown_usb, allow=True, persist=False)
+        session_ok = (
+            (not mon.is_lockdown_active())
+            and mon.is_handle_trusted(999001)
+            and mon._effective_status(unknown_usb) == "ALLOW_SESSION"
+            and store.evaluate_device(unknown_usb) == "UNTRUSTED"
+        )
+
+        # Block permanently -> should re-lock handle & persist BLOCK
+        mon.apply_user_decision(unknown_usb, allow=False, persist=True)
+        blocked_ok = (
+            mon.is_lockdown_active()
+            and (not mon.is_handle_trusted(999001))
+            and store.evaluate_device(unknown_usb) == "BLOCKED"
+        )
+
+        return log_test(
+            "Session-Allow vs Persistent Quarantine State",
+            locked_initially and session_ok and blocked_ok,
+            "Session allow unlocks without disk write; block re-locks & persists",
+        )
+
+
+def test_live_windows_raw_input_monitor():
+    if not IS_WINDOWS:
+        return log_test(
+            "Live Win32 Raw Input Monitor (Non-Windows Skip)",
+            True,
+            "Skipped Win32 window test on non-Windows host",
+        )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = TrustedDeviceStore(os.path.join(tmpdir, "trusted_devices.json"))
+        alerts = []
+        mon = HardwareTrustMonitor(
+            store=store,
+            on_untrusted_device=lambda d, s, p: alerts.append((d.instance_id, s, p)),
+            auto_pnp_disable=False,
+        )
+        started = mon.start()
+        findings = mon.scan_initial_devices()
+        raw_kbds = enumerate_raw_keyboards()
+        mon.stop()
+
+        all_internal = all(d.transport == "INTERNAL" for d in raw_kbds if not store.devices)
+        # Ensure monitor runs cleanly and finds >=1 physical/internal keyboard on Windows
+        ok = started and len(raw_kbds) >= 1 and len(findings) >= 1
+        return log_test(
+            "Live Win32 Raw Input Monitor & Scan",
+            ok,
+            f"started={started}, keyboards={len(raw_kbds)}, alerts={len(alerts)}, all_internal={all_internal}",
+        )
+
+
+def main():
+    print("========================================================================")
+    print(" 🛡️ SPECTREKERNEL v2.0 HARDWARE DEVICE TRUST TEST SUITE")
+    print("========================================================================")
+    r1 = test_raw_path_and_vid_pid_parsing()
+    r2 = test_transport_classification_chains()
+    r3 = test_allowlist_never_autoadmits_and_handles_bt_reconnect()
+    r4 = test_session_allow_and_quarantine_state()
+    r5 = test_live_windows_raw_input_monitor()
+    print("========================================================================")
+    all_ok = r1 and r2 and r3 and r4 and r5
+    print(" ✅ ALL HARDWARE TRUST TESTS PASSED" if all_ok else " ❌ HARDWARE TRUST TESTS FAILED")
+    sys.exit(0 if all_ok else 1)
+
+
+if __name__ == "__main__":
+    main()

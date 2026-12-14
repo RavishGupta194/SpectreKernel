@@ -16,6 +16,7 @@ Features:
 =============================================================================
 """
 
+import argparse
 import sys
 import os
 import time
@@ -33,6 +34,20 @@ try:
     import psutil
 except ImportError:
     psutil = None
+
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from device_trust import (
+    DEFAULT_TRUST_FILE,
+    DeviceDescriptor,
+    HardwareTrustMonitor,
+    TrustedDeviceStore,
+    is_admin,
+)
 
 LOGS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "logs"))
 NODE_TOKEN_FILE = os.path.join(LOGS_DIR, "node_auth.token")
@@ -105,18 +120,29 @@ suppress_until = 0.0
 last_alert_time = 0.0
 total_attacks_blocked = 0
 remediation_queue = queue.Queue(maxsize=64)
+approval_queue = queue.Queue(maxsize=32)
+trust_store = None
+trust_monitor = None
+gui_prompts_enabled = True
 
-def send_alert_to_dashboard(attack_desc, speed_wpm):
+def send_alert_to_dashboard(
+    attack_desc,
+    speed_wpm,
+    name="HackyPi / BadUSB Keystroke Injection",
+    rule_id="RULE_001_BADUSB_INJECTION",
+    target="Windows Raw Input Subsystem (WH_KEYBOARD_LL)",
+    action="BLOCKED (DROPPED & KILLED)",
+):
     """Posts neutralized threat alert to SpectreKernel engine /api/v1/event"""
     def _post():
         url = "http://localhost:5001/api/v1/event"
         payload = {
-            "name": "HackyPi / BadUSB Keystroke Injection",
+            "name": name,
             "pid": 0,
-            "rule": "RULE_001_BADUSB_INJECTION",
-            "desc": f"{attack_desc} (Speed: ~{speed_wpm} WPM). Keystrokes Dropped & Run Dialog Closed.",
-            "target": "Windows Raw Input Subsystem (WH_KEYBOARD_LL)",
-            "action": "BLOCKED (DROPPED & KILLED)",
+            "rule": rule_id,
+            "desc": f"{attack_desc} (Speed: ~{speed_wpm} WPM)." if speed_wpm else attack_desc,
+            "target": target,
+            "action": action,
             "entropy": 8.0
         }
         headers = {'Content-Type': 'application/json'}
@@ -196,6 +222,10 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
             is_autorepeat = vk in pressed_vks
             pressed_vks.add(vk)
 
+            # Layer 1: Untrusted external hardware quarantine lockdown
+            if trust_monitor is not None and trust_monitor.is_lockdown_active():
+                return 1
+
             if now < suppress_until:
                 return 1
 
@@ -273,28 +303,187 @@ def process_watchdog_loop():
         except Exception:
             pass
 
+def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
+    """
+    Displays a mouse/touchpad-clickable approval window for an untrusted external device.
+    Never requires keyboard input so users can approve/block even while keyboard lock is active.
+    """
+    if tk is None or trust_monitor is None:
+        return
+
+    clone_risk = trust_store.has_vid_pid_clone_risk(desc) if trust_store else False
+    root = tk.Tk()
+    root.title("SpectreKernel - Untrusted Hardware Quarantined")
+    root.attributes("-topmost", True)
+    root.configure(bg="#0f172a")
+    root.resizable(False, False)
+
+    lines = [
+        f"Device: {desc.friendly_name}",
+        f"Kind / Bus: {desc.device_kind} via {desc.transport}",
+        f"VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}",
+        f"Instance ID: {desc.instance_id}",
+    ]
+    if pnp_disabled:
+        lines.append("Quarantine Mode: Hardware HID driver disabled via pnputil (Admin).")
+    elif desc.device_kind == "KEYBOARD":
+        lines.append("Quarantine Mode: Software keyboard input lockdown active (use mouse/touchpad).")
+    if clone_risk:
+        lines.append("WARNING: VID:PID matches another enrolled USB device (possible clone or port swap)!")
+    if desc.device_kind == "USB_NET":
+        lines.append("WARNING: Unexpected USB Network Adapter (possible Bash Bunny / LAN Turtle)!")
+
+    tk.Label(
+        root,
+        text="UNTRUSTED EXTERNAL HARDWARE DETECTED",
+        font=("Segoe UI", 11, "bold"),
+        fg="#f87171",
+        bg="#0f172a",
+        padx=16,
+        pady=10,
+    ).pack(anchor="w")
+
+    tk.Label(
+        root,
+        text="\n".join(lines),
+        justify="left",
+        font=("Consolas", 9),
+        fg="#e2e8f0",
+        bg="#1e293b",
+        padx=14,
+        pady=10,
+        wraplength=540,
+    ).pack(fill="x", padx=16, pady=4)
+
+    btn_frame = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
+    btn_frame.pack(fill="x")
+
+    def _choose(allow: bool, persist: bool):
+        trust_monitor.apply_user_decision(desc, allow=allow, persist=persist)
+        root.destroy()
+
+    tk.Button(
+        btn_frame,
+        text="Block / Quarantine",
+        command=lambda: _choose(False, True),
+        bg="#dc2626",
+        fg="white",
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        pady=6,
+    ).pack(side="left", padx=4)
+
+    tk.Button(
+        btn_frame,
+        text="Allow This Session",
+        command=lambda: _choose(True, False),
+        bg="#d97706",
+        fg="white",
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        pady=6,
+    ).pack(side="left", padx=4)
+
+    tk.Button(
+        btn_frame,
+        text="Trust Permanently",
+        command=lambda: _choose(True, True),
+        bg="#059669",
+        fg="white",
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        pady=6,
+    ).pack(side="right", padx=4)
+
+    root.protocol("WM_DELETE_WINDOW", lambda: _choose(False, False))
+    root.mainloop()
+
+
+def _approval_prompt_worker():
+    while True:
+        desc, status, pnp_disabled = approval_queue.get()
+        try:
+            if gui_prompts_enabled and tk is not None:
+                _show_mouse_approval_dialog(desc, status, pnp_disabled)
+        except Exception:
+            pass
+        finally:
+            approval_queue.task_done()
+
+
+def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
+    timestamp = time.strftime("%H:%M:%S")
+    mode = "PnP Device Disabled (Admin)" if pnp_disabled else "Software Input Quarantine (WH_KEYBOARD_LL)"
+    print(f"\n[!] 🚨 [{timestamp}] UNTRUSTED {desc.transport} {desc.device_kind} DETECTED!", flush=True)
+    print(f"    ├─ Name: {desc.friendly_name}", flush=True)
+    print(f"    ├─ VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}", flush=True)
+    print(f"    ├─ Instance: {desc.instance_id}", flush=True)
+    print(f"    └─ Quarantine: {mode}", flush=True)
+
+    try:
+        winsound.MessageBeep(winsound.MB_ICONHAND)
+    except Exception:
+        pass
+
+    send_alert_to_dashboard(
+        attack_desc=f"Untrusted {desc.transport} {desc.device_kind} quarantined: {desc.friendly_name} ({desc.vid_pid or 'N/A'})",
+        speed_wpm=0,
+        name=f"Untrusted {desc.transport} {desc.device_kind}",
+        rule_id="RULE_002_UNTRUSTED_HARDWARE_DEVICE",
+        target=desc.instance_id,
+        action=f"QUARANTINED ({mode})",
+    )
+
+    if gui_prompts_enabled:
+        try:
+            approval_queue.put_nowait((desc, status, pnp_disabled))
+        except queue.Full:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
 def main():
-    print("""
+    global trust_store, trust_monitor, gui_prompts_enabled
+
+    parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
+    parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
+    parser.add_argument("--no-pnp", action="store_true", help="Disable Admin pnputil device disabling")
+    parser.add_argument("--store", default=DEFAULT_TRUST_FILE, help="Path to trusted_devices.json")
+    args = parser.parse_args()
+
+    gui_prompts_enabled = not args.no_gui
+    trust_store = TrustedDeviceStore(args.store)
+    trust_monitor = HardwareTrustMonitor(
+        store=trust_store,
+        on_untrusted_device=_on_untrusted_hardware,
+        auto_pnp_disable=(not args.no_pnp),
+    )
+
+    print(f"""
 =============================================================================
-🛡️ SPECTRE HOST SHIELD | WINDOWS BADUSB / HACKYPI NEUTRALIZER
+🛡️ SPECTRE HOST SHIELD v2.0 | USB/BT TRUST + KEYSTROKE GUARD
 =============================================================================
-[*] Status: ACTIVE & MONITORING WINDOWS OS RAW INPUT (WH_KEYBOARD_LL)
-[*] Defense Mechanism:
-    - Biological Typing Speed Threshold: <30ms inter-key latency
-    - Action on Detection: Instant Keystroke Drop + Run Dialog Kill
-    - Dashboard Telemetry: Streaming to http://localhost:5001/events
-[*] Normal Human Typing: 100% Permitted & Unhindered
+[*] Status: ACTIVE | Admin PnP Quarantine: {is_admin() and not args.no_pnp}
+[*] Trust Allowlist: {trust_store.store_path}
+[*] Defense Layers:
+    1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)
+    2. Keystroke Burst Guard (<30ms inter-key latency + auto-repeat filter)
+    3. Suspicious Process Watcher (psutil cmdline monitor)
+    4. Authenticated Telemetry: http://localhost:5001/api/v1/event
 -----------------------------------------------------------------------------
-Plugging in a BadUSB / HackyPi device will be immediately neutralized!
-Press Ctrl+C to terminate shield.
+Scanning attached devices (external USB/BT devices require explicit trust)...
 """)
 
-    # Start background remediation & process watchdog threads
     threading.Thread(target=_remediation_worker, daemon=True, name="spectre-remediation").start()
+    threading.Thread(target=_approval_prompt_worker, daemon=True, name="spectre-approval-ui").start()
     threading.Thread(target=process_watchdog_loop, daemon=True, name="spectre-watchdog").start()
+
+    trust_monitor.start()
+    findings = trust_monitor.scan_initial_devices()
+    for desc, status in findings:
+        print(f"  [{status:<14}] {desc.device_kind:<8} | {desc.transport:<9} | {desc.vid_pid or 'N/A':<9} | {desc.friendly_name}")
 
     # Install Low-Level Keyboard Hook (hMod=0 for WH_KEYBOARD_LL global hook)
     hook_callback = HOOKPROC(low_level_keyboard_handler)
@@ -303,19 +492,20 @@ Press Ctrl+C to terminate shield.
     if not hook:
         err = ctypes.get_last_error()
         print(f"[-] Error installing Windows hook: Error Code {err}")
+        trust_monitor.stop()
         sys.exit(1)
 
-    print("[+] Windows WH_KEYBOARD_LL Low-Level Hook Successfully Registered.")
+    print("[+] Windows WH_KEYBOARD_LL + Raw Input Device Monitor Active. Press Ctrl+C to stop.")
 
     try:
         msg = wintypes.MSG()
-        # Message pump to process Windows hook events
         while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) != 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     except KeyboardInterrupt:
         print("\n[*] Unhooking Windows input listener...")
     finally:
+        trust_monitor.stop()
         user32.UnhookWindowsHookEx(hook)
         print("[+] Spectre Host Shield Cleanly Detached.")
 
