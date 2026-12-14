@@ -1,0 +1,89 @@
+{
+    "version": "4.0",
+    "rules": [
+        {
+            "rule_id": "RULE_001_C2_PORT_TRAP",
+            "name": "C2 Reverse Shell Port Trap",
+            "severity": "CRITICAL",
+            "description": "Traps connections to dedicated C2 ports; binary name ignored to prevent renaming evasion",
+            "condition": {
+                "ports": [
+                    4444,
+                    1337,
+                    8888,
+                    9001,
+                    31337,
+                    5555,
+                    9999,
+                    4445,
+                    6667
+                ],
+                "ignore_process_name": true,
+                "action": "SIGKILL"
+            }
+        },
+        {
+            "rule_id": "RULE_002_STDIO_HIJACK",
+            "name": "Behavioral Stdio Redirection Hijack",
+            "severity": "CRITICAL",
+            "description": "Intercepts dup2/dup3 cloning sockets to stdin(0), stdout(1), or stderr(2)",
+            "condition": {
+                "event_types": [
+                    6
+                ],
+                "target_fds": [
+                    0,
+                    1,
+                    2
+                ],
+                "action": "SIGKILL"
+            }
+        },
+        {
+            "rule_id": "RULE_003_OFFENSIVE_TOOL",
+            "name": "Dual Offensive Tool & High Port Trapping",
+            "severity": "HIGH",
+            "description": "Intercepts netcat/socat connecting outbound to high ports >= 1024",
+            "condition": {
+                "process_names": [
+                    "nc",
+                    "ncat",
+                    "netcat",
+                    "socat"
+                ],
+                "min_port": 1024,
+                "exclude_ports": [
+                    80,
+                    443,
+                    53
+                ],
+                "action": "SIGKILL"
+            }
+        },
+        {
+            "rule_id": "RULE_004_RANSOMWARE_ENTROPY",
+            "name": "High Shannon Entropy Encryption Burst",
+            "severity": "CRITICAL",
+            "description": "Detects high-entropy (>7.0) rapid file modification burst",
+            "condition": {
+                "max_entropy": 7.0,
+                "action": "SIGKILL"
+            }
+        },
+        {
+            "rule_id": "RULE_005_UNAUTHORIZED_ROOTKIT",
+            "name": "Kernel Module Rootkit Injection",
+            "severity": "CRITICAL",
+            "description": "Blocks unauthorized LKM loading via init_module/finit_module",
+            "condition": {
+                "syscalls": [
+                    "init_module",
+                    "finit_module",
+                    "sys_enter_init_module",
+                    "sys_enter_finit_module"
+                ],
+                "action": "SIGKILL"
+            }
+        }
+    ]
+}
