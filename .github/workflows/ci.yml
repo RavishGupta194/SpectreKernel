@@ -1,0 +1,57 @@
+name: SpectreKernel CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  python-verification:
+    name: Python Daemon & Security Suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check all Python modules
+        run: python -m compileall -q daemon tests windows_agent
+
+      - name: Run deterministic verification suites
+        run: |
+          python tests/run_verification_suite.py
+          python tests/test_fim_tamper.py
+          python tests/test_ransomware.py
+          python tests/test_reverse_shell.py
+          python tests/test_extreme_adversarial.py
+
+  frontend-build:
+    name: Build Website & SOC Dashboard
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [ website, frontend ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: '${{ matrix.app }}/package-lock.json'
+
+      - name: Install dependencies & build ${{ matrix.app }}
+        working-directory: ${{ matrix.app }}
+        run: |
+          npm ci
+          npm run build
