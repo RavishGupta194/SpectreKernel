@@ -2,6 +2,7 @@
 
 **Linux eBPF Host Telemetry, Reactive Intrusion Containment, File Integrity Rollback & Windows BadUSB Guard**
 
+[![CI](https://github.com/RavishGupta194/SpectreKernel/actions/workflows/ci.yml/badge.svg)](https://github.com/RavishGupta194/SpectreKernel/actions/workflows/ci.yml)
 [![Kernel](https://img.shields.io/badge/Kernel-Linux%20eBPF%20(5.4%2B)-0ea5e9.svg)](#architecture)
 [![Runtime](https://img.shields.io/badge/Runtime-BCC%20JIT%20%7C%20Python%203.10%2B-10b981.svg)](#quickstart)
 [![Frontend](https://img.shields.io/badge/UI-React%2018%20%7C%20Vite%20%7C%20Three.js-6366f1.svg)](#web-dashboards)
@@ -136,7 +137,12 @@ SpectreKernel/
 - **Linux / WSL2 (for Ring-0 eBPF probes):** Linux Kernel `5.4+`, `python3-bcc`, `bpfcc-tools`, `linux-headers-$(uname -r)`, Python `3.10+`
 - **Windows (optional BadUSB Shield & Dashboards):** Python `3.10+`, Node.js `18+`
 
-### 1. Install Dependencies
+### 1. Clone & Install Dependencies
+
+```bash
+git clone https://github.com/RavishGupta194/SpectreKernel.git
+cd SpectreKernel
+```
 
 **Linux / WSL2 (Ubuntu/Debian):**
 ```bash

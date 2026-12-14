@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import * as THREE from 'three';
-import { 
-  Cpu, 
-  Zap, 
-  Lock, 
-  Flame, 
-  ShieldCheck, 
-  Download, 
-  Terminal, 
-  CheckCircle2, 
+import {
+  Cpu,
+  Zap,
+  Lock,
+  Flame,
+  ShieldCheck,
+  Download,
+  Terminal,
+  CheckCircle2,
   Sparkles,
   ArrowRight,
   Key,
@@ -50,14 +50,14 @@ const playMechanicalSwitchSound = (isMuted, type = 'down') => {
       // Tactile Key Switch Downstroke Click
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      
+
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(1400, ctx.currentTime);
       osc.frequency.exponentialRampToValueAtTime(220, ctx.currentTime + 0.035);
-      
+
       gain.gain.setValueAtTime(0.25, ctx.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.035);
-      
+
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start();
@@ -66,14 +66,14 @@ const playMechanicalSwitchSound = (isMuted, type = 'down') => {
       // Key Upstroke Bottom-Out Mechanical Thock
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      
+
       osc.type = 'sine';
       osc.frequency.setValueAtTime(420, ctx.currentTime);
       osc.frequency.exponentialRampToValueAtTime(90, ctx.currentTime + 0.045);
-      
+
       gain.gain.setValueAtTime(0.18, ctx.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.045);
-      
+
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start();
@@ -400,12 +400,12 @@ export default function App() {
     const interval = setInterval(() => fetchTelemetry(false), 2500);
     return () => clearInterval(interval);
   }, []);
-  
+
   // Genuine Installer Customization & FAQ State
   const [installMode, setInstallMode] = useState('enforce');
   const [entropyLevel, setEntropyLevel] = useState('7.0');
   const [openFaq, setOpenFaq] = useState(null);
-  
+
   // CrowdStrike-Style Architecture Wheel Node State
   const [activeArcNode, setActiveArcNode] = useState(0);
 
@@ -431,7 +431,7 @@ export default function App() {
   });
 
   const getDynamicInstallCommand = () => {
-    return `curl -fsSL https://raw.githubusercontent.com/Project-NSC/SpectreKernel/main/install.sh | bash -s -- --mode=${installMode} --entropy=${entropyLevel}`;
+    return `curl -fsSL https://raw.githubusercontent.com/RavishGupta194/SpectreKernel/main/install.sh | bash -s -- --mode=${installMode} --entropy=${entropyLevel}`;
   };
 
   const handleCopyCommand = () => {
@@ -454,7 +454,7 @@ export default function App() {
   };
 
   const handleDirectGitHubDownload = async (filename) => {
-    const rawUrl = `https://raw.githubusercontent.com/Project-NSC/SpectreKernel/main/${filename}`;
+    const rawUrl = `https://raw.githubusercontent.com/RavishGupta194/SpectreKernel/main/${filename}`;
     try {
       const res = await fetch(rawUrl);
       if (!res.ok) throw new Error('Fetch failed');
@@ -508,33 +508,29 @@ export default function App() {
   };
 
   return (
-    <div className={`min-h-screen font-sans transition-colors duration-300 relative overflow-hidden ${
-      darkMode 
-        ? 'bg-[#070b14] text-slate-100 selection:bg-cyan-500/30 selection:text-cyan-200' 
+    <div className={`min-h-screen font-sans transition-colors duration-300 relative overflow-hidden ${darkMode
+        ? 'bg-[#070b14] text-slate-100 selection:bg-cyan-500/30 selection:text-cyan-200'
         : 'bg-[#f8fafc] text-slate-900 selection:bg-cyan-500/20 selection:text-cyan-900'
-    }`}>
-      
+      }`}>
+
       {/* 3D WebGL Background Canvas */}
       <DynamicCyberCanvas darkMode={darkMode} />
 
       {/* Radial Background Aura */}
-      <div className={`absolute top-[-150px] left-1/2 -translate-x-1/2 w-[1300px] h-[650px] blur-[160px] rounded-full pointer-events-none -z-10 ${
-        darkMode
+      <div className={`absolute top-[-150px] left-1/2 -translate-x-1/2 w-[1300px] h-[650px] blur-[160px] rounded-full pointer-events-none -z-10 ${darkMode
           ? 'bg-gradient-to-tr from-cyan-600/20 via-indigo-600/15 to-purple-600/10'
           : 'bg-gradient-to-tr from-sky-200/50 via-indigo-200/40 to-purple-200/30'
-      }`} />
+        }`} />
 
       {/* Top Navbar Header with Eye-Zoom 3D Entrance (Level 1) */}
-      <header className={`border-b sticky top-0 z-50 px-6 py-4 transition-colors animate-eye-zoom-1 ${
-        darkMode 
-          ? 'border-slate-800/80 bg-[#070b14]/70 backdrop-blur-xl' 
+      <header className={`border-b sticky top-0 z-50 px-6 py-4 transition-colors animate-eye-zoom-1 ${darkMode
+          ? 'border-slate-800/80 bg-[#070b14]/70 backdrop-blur-xl'
           : 'border-slate-200/80 bg-white/75 backdrop-blur-xl shadow-sm'
-      }`}>
+        }`}>
         <div className="max-w-6xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className={`w-10 h-10 rounded-2xl flex items-center justify-center font-bold relative ${
-              darkMode ? 'bg-cyan-500/10 border border-cyan-500/30 text-cyan-400' : 'bg-slate-900 text-white shadow-md'
-            }`}>
+            <div className={`w-10 h-10 rounded-2xl flex items-center justify-center font-bold relative ${darkMode ? 'bg-cyan-500/10 border border-cyan-500/30 text-cyan-400' : 'bg-slate-900 text-white shadow-md'
+              }`}>
               <Cpu className="w-5 h-5" />
               <div className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-white animate-pulse" />
             </div>
@@ -548,9 +544,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className={`hidden md:flex items-center gap-8 text-xs font-bold tracking-wide uppercase ${
-            darkMode ? 'text-slate-300' : 'text-slate-700'
-          }`}>
+          <div className={`hidden md:flex items-center gap-8 text-xs font-bold tracking-wide uppercase ${darkMode ? 'text-slate-300' : 'text-slate-700'
+            }`}>
             <a href="#enrollment" className="hover:text-cyan-600 transition-colors flex items-center gap-1.5">
               <Key className="w-3.5 h-3.5 text-cyan-500" /> Fleet Enrollment
             </a>
@@ -572,15 +567,14 @@ export default function App() {
               setActiveViewport('telemetry');
               playMechanicalSwitchSound(!soundEnabled, 'down');
             }}
-            className={`hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-xl border text-[11px] font-mono font-bold transition-all shadow-xs ${
-              engineConnected
+            className={`hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-xl border text-[11px] font-mono font-bold transition-all shadow-xs ${engineConnected
                 ? darkMode
                   ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20'
                   : 'bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100'
                 : darkMode
                   ? 'bg-rose-500/10 border-rose-500/30 text-rose-400 hover:bg-rose-500/20'
                   : 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'
-            }`}
+              }`}
             title={engineConnected ? "SpectreKernel Engine Online on Port 5001" : "SpectreKernel Engine Offline on Port 5001"}
           >
             <span className={`w-2 h-2 rounded-full ${engineConnected ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
@@ -595,11 +589,10 @@ export default function App() {
                 setSoundEnabled(next);
                 playMechanicalSwitchSound(!next, 'down');
               }}
-              className={`p-2.5 rounded-xl border transition-all ${
-                darkMode
+              className={`p-2.5 rounded-xl border transition-all ${darkMode
                   ? 'bg-slate-800/80 border-slate-700 text-cyan-400 hover:bg-slate-700'
                   : 'bg-white/80 border-slate-300 text-slate-700 hover:bg-slate-50'
-              }`}
+                }`}
               title={soundEnabled ? "Tactile Sound FX: ON" : "Tactile Sound FX: MUTED"}
             >
               {soundEnabled ? <Volume2 className="w-4 h-4 text-cyan-500" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
@@ -608,11 +601,10 @@ export default function App() {
             {/* Theme Toggle Button */}
             <button
               onClick={() => setDarkMode(!darkMode)}
-              className={`p-2.5 rounded-xl border transition-all ${
-                darkMode
+              className={`p-2.5 rounded-xl border transition-all ${darkMode
                   ? 'bg-slate-800/80 border-slate-700 text-amber-300 hover:bg-slate-700'
                   : 'bg-white/80 border-slate-300 text-slate-700 hover:bg-slate-50'
-              }`}
+                }`}
               title="Toggle Light/Dark Mode"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -620,11 +612,10 @@ export default function App() {
 
             <button
               onClick={() => handleDirectGitHubDownload('install.bat')}
-              className={`font-bold px-5 py-2.5 rounded-xl text-xs transition-all shadow-md flex items-center gap-2 ${
-                darkMode
+              className={`font-bold px-5 py-2.5 rounded-xl text-xs transition-all shadow-md flex items-center gap-2 ${darkMode
                   ? 'bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/30'
                   : 'bg-slate-900 hover:bg-slate-800 text-white'
-              }`}
+                }`}
             >
               <Download className="w-4 h-4 text-cyan-400" /> Download Installer
             </button>
@@ -634,37 +625,33 @@ export default function App() {
 
       {/* 1. HERO HEADER SECTION with Eye-Zoom 3D Entrance */}
       <section className="pt-20 pb-16 px-6 max-w-5xl mx-auto text-center space-y-8 relative z-10 [perspective:1200px]">
-        <div className={`animate-eye-zoom-2 inline-flex items-center gap-3 px-4 py-2 rounded-2xl border text-xs font-bold font-mono shadow-sm ${
-          darkMode 
-            ? 'bg-slate-900/60 backdrop-blur-md border-slate-800 text-white' 
+        <div className={`animate-eye-zoom-2 inline-flex items-center gap-3 px-4 py-2 rounded-2xl border text-xs font-bold font-mono shadow-sm ${darkMode
+            ? 'bg-slate-900/60 backdrop-blur-md border-slate-800 text-white'
             : 'bg-white/60 backdrop-blur-md border-slate-200 text-slate-900'
-        }`}>
+          }`}>
           <div className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
           <span className="text-cyan-600 font-extrabold">[ TELEMETRY ENGINE ONLINE ]</span>
           <span className="text-slate-400">|</span>
           <span className={darkMode ? 'text-slate-300' : 'text-slate-600'}>eBPF Probe: Active</span>
         </div>
 
-        <h1 className={`animate-eye-zoom-2 text-4xl sm:text-6xl font-black tracking-tight max-w-4xl mx-auto leading-[1.12] ${
-          darkMode ? 'text-white' : 'text-slate-950'
-        }`}>
+        <h1 className={`animate-eye-zoom-2 text-4xl sm:text-6xl font-black tracking-tight max-w-4xl mx-auto leading-[1.12] ${darkMode ? 'text-white' : 'text-slate-950'
+          }`}>
           Kernel-Level Security. <br className="hidden sm:inline" />
           <span className="text-transparent bg-clip-text bg-gradient-to-r from-cyan-600 via-indigo-600 to-purple-600">
             Microsecond Precision.
           </span>
         </h1>
 
-        <p className={`animate-eye-zoom-3 text-base sm:text-lg max-w-2xl mx-auto leading-relaxed font-semibold ${
-          darkMode ? 'text-slate-300' : 'text-slate-700'
-        }`}>
-          SpectreKernel hooks into Linux kernel system call boundaries (<code className={`font-mono font-bold px-2 py-0.5 rounded border ${
-            darkMode ? 'bg-cyan-950 text-cyan-300 border-cyan-800' : 'bg-cyan-100 text-slate-950 border-cyan-300'
-          }`}>sys_enter_execve</code>) to block zero-day ransomware bursts, reverse shells, and hardware BadUSB attacks in microseconds.
+        <p className={`animate-eye-zoom-3 text-base sm:text-lg max-w-2xl mx-auto leading-relaxed font-semibold ${darkMode ? 'text-slate-300' : 'text-slate-700'
+          }`}>
+          SpectreKernel hooks into Linux kernel system call boundaries (<code className={`font-mono font-bold px-2 py-0.5 rounded border ${darkMode ? 'bg-cyan-950 text-cyan-300 border-cyan-800' : 'bg-cyan-100 text-slate-950 border-cyan-300'
+            }`}>sys_enter_execve</code>) to block zero-day ransomware bursts, reverse shells, and hardware BadUSB attacks in microseconds.
         </p>
 
         {/* True Connected 3D Mechanical Keycaps (Locked 3D Geometry + Tactile Switch Audio) */}
         <div className="animate-eye-zoom-3 flex flex-col sm:flex-row items-center justify-center gap-14 max-w-2xl mx-auto pt-10 pb-10 [perspective:1000px]">
-          
+
           {/* Windows 3D Keycap (.bat) */}
           <div className="w-full sm:w-1/2 relative group select-none">
             <button
@@ -745,13 +732,12 @@ export default function App() {
       {/* 🛡️ 2. FLEET NODE ENROLLMENT & SENSOR IDENTITY REGISTRATION           */}
       {/* -------------------------------------------------------------------- */}
       <section id="enrollment" className="py-8 px-6 max-w-4xl mx-auto relative z-10">
-        <div className={`p-8 sm:p-10 rounded-3xl border backdrop-blur-sm shadow-md space-y-6 relative overflow-hidden transition-all ${
-          darkMode
+        <div className={`p-8 sm:p-10 rounded-3xl border backdrop-blur-sm shadow-md space-y-6 relative overflow-hidden transition-all ${darkMode
             ? 'bg-slate-900/25 border-slate-800/60 shadow-slate-950/30'
             : 'bg-white/35 border-white/60 shadow-slate-200/40'
-        }`}>
+          }`}>
           <div className="absolute top-0 right-0 w-64 h-64 bg-cyan-400/10 rounded-full blur-3xl pointer-events-none" />
-          
+
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative z-10">
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-600 border border-emerald-500/30 text-xs font-bold font-mono">
@@ -773,22 +759,20 @@ export default function App() {
 
           {/* Key Output Render */}
           {generatedKey && (
-            <div className={`p-4 rounded-2xl border flex items-center justify-between gap-4 text-sm animate-fade-in shadow-inner ${
-              darkMode 
-                ? 'bg-slate-950/60 border-slate-800' 
+            <div className={`p-4 rounded-2xl border flex items-center justify-between gap-4 text-sm animate-fade-in shadow-inner ${darkMode
+                ? 'bg-slate-950/60 border-slate-800'
                 : 'bg-white/70 border-slate-200'
-            }`}>
+              }`}>
               <div>
                 <span className={`text-xs font-mono font-bold block ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>ENROLLED SENSOR NODE KEY:</span>
                 <span className="text-cyan-700 font-mono font-black text-base tracking-wider">{generatedKey}</span>
               </div>
               <button
                 onClick={handleCopyKey}
-                className={`px-4 py-2 rounded-xl text-xs font-mono font-bold transition-all shadow-sm flex items-center gap-1.5 ${
-                  darkMode 
-                    ? 'bg-slate-800 text-white hover:bg-slate-700' 
+                className={`px-4 py-2 rounded-xl text-xs font-mono font-bold transition-all shadow-sm flex items-center gap-1.5 ${darkMode
+                    ? 'bg-slate-800 text-white hover:bg-slate-700'
                     : 'bg-white border border-slate-300 text-slate-900 hover:bg-slate-50'
-                }`}
+                  }`}
               >
                 {copiedKey ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-cyan-600" />}
                 {copiedKey ? 'COPIED!' : 'COPY NODE KEY'}
@@ -803,7 +787,7 @@ export default function App() {
       {/* -------------------------------------------------------------------- */}
       <section className="py-12 px-4 sm:px-8 max-w-7xl mx-auto relative z-10">
         <div className="w-full flex flex-col items-center justify-center space-y-10">
-          
+
           {/* Section Header (Ultrawide Header - Single Line Layout) */}
           <div className="text-center space-y-3 max-w-5xl mx-auto">
             <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-cyan-500/10 text-cyan-800 border border-cyan-500/40 text-xs font-black font-mono shadow-xs tracking-wider">
@@ -819,12 +803,11 @@ export default function App() {
 
           {/* Radial Arc Wheel Canvas & Nodes Container (Ultrawide Widescreen & No Top Clipping) */}
           <div className="relative w-full flex flex-col items-center justify-center pt-8 overflow-visible">
-            
+
             {/* Ambient Background Radial Aura */}
-            <div className={`absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-[48rem] h-[48rem] rounded-full blur-3xl opacity-35 transition-all duration-700 pointer-events-none ${
-              activeArcNode <= 1 ? 'bg-cyan-500/40' :
-              activeArcNode <= 4 ? 'bg-rose-500/40' : 'bg-purple-500/40'
-            }`} />
+            <div className={`absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-[48rem] h-[48rem] rounded-full blur-3xl opacity-35 transition-all duration-700 pointer-events-none ${activeArcNode <= 1 ? 'bg-cyan-500/40' :
+                activeArcNode <= 4 ? 'bg-rose-500/40' : 'bg-purple-500/40'
+              }`} />
 
             {/* SVG Ultrawide Concentric Arcs Wheel (Zero Clipping) */}
             <div className="relative w-full max-w-6xl aspect-[2.1/1] flex items-end justify-center overflow-visible">
@@ -928,8 +911,8 @@ export default function App() {
                     className="animate-laser-beam pointer-events-none"
                   />
                 )}
-                <text 
-                  className="text-[12px] font-mono font-black uppercase tracking-[0.28em] cursor-pointer" 
+                <text
+                  className="text-[12px] font-mono font-black uppercase tracking-[0.28em] cursor-pointer"
                   fill={darkMode ? '#f8fafc' : '#0f172a'}
                   onMouseEnter={() => {
                     setActiveArcNode(5);
@@ -977,8 +960,8 @@ export default function App() {
                     className="animate-laser-beam pointer-events-none"
                   />
                 )}
-                <text 
-                  className="text-[11px] font-mono font-black uppercase tracking-[0.22em] cursor-pointer" 
+                <text
+                  className="text-[11px] font-mono font-black uppercase tracking-[0.22em] cursor-pointer"
                   fill={darkMode ? '#f8fafc' : '#0f172a'}
                   onMouseEnter={() => {
                     setActiveArcNode(2);
@@ -1025,8 +1008,8 @@ export default function App() {
                     className="animate-laser-beam pointer-events-none"
                   />
                 )}
-                <text 
-                  className="text-[10px] font-mono font-black uppercase tracking-[0.2em] cursor-pointer" 
+                <text
+                  className="text-[10px] font-mono font-black uppercase tracking-[0.2em] cursor-pointer"
                   fill={darkMode ? '#f8fafc' : '#0f172a'}
                   onMouseEnter={() => {
                     setActiveArcNode(0);
@@ -1046,7 +1029,7 @@ export default function App() {
                   strokeWidth="4"
                   className="drop-shadow-2xl"
                 />
-                
+
                 {/* Core Nucleus Text Labels */}
                 <g className="pointer-events-none text-center">
                   <circle cx="600" cy="485" r="32" fill="#0284c7" fillOpacity="0.25" stroke="#38bdf8" strokeWidth="2.5" />
@@ -1068,12 +1051,12 @@ export default function App() {
                   // Layer 1 Nodes (Inner Arc - Cyan)
                   { id: 0, label: 'sys_enter_execve', pos: 'bottom-[33%] left-[32%]', color: darkMode ? 'bg-slate-950/90 border-cyan-400 text-cyan-300' : 'bg-white/95 border-cyan-600 text-cyan-900 shadow-md', icon: Cpu },
                   { id: 1, label: 'BCC Runtime JIT Engine', pos: 'bottom-[33%] right-[32%]', color: darkMode ? 'bg-slate-950/90 border-cyan-400 text-cyan-300' : 'bg-white/95 border-cyan-600 text-cyan-900 shadow-md', icon: ShieldCheck },
-                  
+
                   // Layer 2 Nodes (Middle Arc - Crimson/Rose/Amber)
                   { id: 2, label: 'Shannon Entropy H(X)≥7.0', pos: 'bottom-[56%] left-[23%]', color: darkMode ? 'bg-slate-950/90 border-rose-400 text-rose-300' : 'bg-white/95 border-rose-600 text-rose-900 shadow-md', icon: Flame },
                   { id: 3, label: 'BadUSB HID Guard', pos: 'bottom-[75%] left-[45%]', color: darkMode ? 'bg-slate-950/90 border-amber-400 text-amber-300' : 'bg-white/95 border-amber-600 text-amber-900 shadow-md', icon: Zap },
                   { id: 4, label: 'SHA-256 FIM Rollback', pos: 'bottom-[56%] right-[23%]', color: darkMode ? 'bg-slate-950/90 border-emerald-400 text-emerald-300' : 'bg-white/95 border-emerald-600 text-emerald-900 shadow-md', icon: Lock },
-                  
+
                   // Layer 3 Nodes (Outer Arc - Purple/Indigo)
                   { id: 5, label: 'Reactive SIGKILL (9)', pos: 'bottom-[88%] left-[26%]', color: darkMode ? 'bg-slate-950/90 border-purple-400 text-purple-300' : 'bg-white/95 border-purple-600 text-purple-900 shadow-md', icon: Target },
                   { id: 6, label: 'Syslog & React Telemetry', pos: 'bottom-[88%] right-[26%]', color: darkMode ? 'bg-slate-950/90 border-indigo-400 text-indigo-300' : 'bg-white/95 border-indigo-600 text-indigo-900 shadow-md', icon: Activity }
@@ -1085,11 +1068,10 @@ export default function App() {
                       key={node.id}
                       onMouseEnter={() => { setActiveArcNode(node.id); playMechanicalSwitchSound(soundEnabled, 'down'); }}
                       onClick={() => setActiveArcNode(node.id)}
-                      className={`pointer-events-auto absolute ${node.pos} transform -translate-x-1/2 translate-y-1/2 px-4 py-1.5 rounded-full border-2 text-[11px] font-mono font-black transition-all duration-300 flex items-center gap-2 ${node.color} ${
-                        isActive 
-                          ? 'scale-115 ring-4 ring-cyan-500/40 z-30 opacity-100 shadow-xl scale-110' 
+                      className={`pointer-events-auto absolute ${node.pos} transform -translate-x-1/2 translate-y-1/2 px-4 py-1.5 rounded-full border-2 text-[11px] font-mono font-black transition-all duration-300 flex items-center gap-2 ${node.color} ${isActive
+                          ? 'scale-115 ring-4 ring-cyan-500/40 z-30 opacity-100 shadow-xl scale-110'
                           : 'opacity-90 hover:opacity-100 hover:scale-105 z-20'
-                      }`}
+                        }`}
                     >
                       <NodeIcon className="w-3.5 h-3.5" />
                       <span>{node.label}</span>
@@ -1119,13 +1101,12 @@ export default function App() {
 
         {/* 3 Subtle Light Frost Cards with Eye-Zoom 3D Entrance */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 [perspective:1000px]">
-          
+
           {/* Frosted Card 01 */}
-          <div className={`animate-eye-zoom-4 p-6 rounded-2xl border backdrop-blur-sm shadow-sm transition-all duration-300 hover:-translate-y-1 space-y-3 ${
-            darkMode 
-              ? 'bg-slate-900/25 border-slate-800/60 hover:border-cyan-500/40' 
+          <div className={`animate-eye-zoom-4 p-6 rounded-2xl border backdrop-blur-sm shadow-sm transition-all duration-300 hover:-translate-y-1 space-y-3 ${darkMode
+              ? 'bg-slate-900/25 border-slate-800/60 hover:border-cyan-500/40'
               : 'bg-white/35 border-white/60 hover:border-cyan-300 shadow-slate-200/30'
-          }`}>
+            }`}>
             <div className="w-11 h-11 rounded-2xl bg-cyan-50 border border-cyan-100 flex items-center justify-center text-cyan-700 font-bold">
               <Cpu className="w-6 h-6" />
             </div>
@@ -1139,11 +1120,10 @@ export default function App() {
           </div>
 
           {/* Frosted Card 02 */}
-          <div className={`animate-eye-zoom-4 p-6 rounded-2xl border backdrop-blur-sm shadow-sm transition-all duration-300 hover:-translate-y-1 space-y-3 ${
-            darkMode 
-              ? 'bg-slate-900/25 border-slate-800/60 hover:border-rose-500/40' 
+          <div className={`animate-eye-zoom-4 p-6 rounded-2xl border backdrop-blur-sm shadow-sm transition-all duration-300 hover:-translate-y-1 space-y-3 ${darkMode
+              ? 'bg-slate-900/25 border-slate-800/60 hover:border-rose-500/40'
               : 'bg-white/35 border-white/60 hover:border-rose-300 shadow-slate-200/30'
-          }`}>
+            }`}>
             <div className="w-11 h-11 rounded-2xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-700 font-bold">
               <Flame className="w-6 h-6" />
             </div>
@@ -1157,11 +1137,10 @@ export default function App() {
           </div>
 
           {/* Frosted Card 03 */}
-          <div className={`animate-eye-zoom-4 p-6 rounded-2xl border backdrop-blur-sm shadow-sm transition-all duration-300 hover:-translate-y-1 space-y-3 ${
-            darkMode 
-              ? 'bg-slate-900/25 border-slate-800/60 hover:border-indigo-500/40' 
+          <div className={`animate-eye-zoom-4 p-6 rounded-2xl border backdrop-blur-sm shadow-sm transition-all duration-300 hover:-translate-y-1 space-y-3 ${darkMode
+              ? 'bg-slate-900/25 border-slate-800/60 hover:border-indigo-500/40'
               : 'bg-white/35 border-white/60 hover:border-indigo-300 shadow-slate-200/30'
-          }`}>
+            }`}>
             <div className="w-11 h-11 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-700 font-bold">
               <Lock className="w-6 h-6" />
             </div>
@@ -1181,12 +1160,11 @@ export default function App() {
       {/* 💻 4. EXECUTION PIPELINE COMMAND CONSOLE (LIGHT FROST CONSOLE)        */}
       {/* -------------------------------------------------------------------- */}
       <section id="pipeline" className="py-12 px-6 max-w-4xl mx-auto relative z-10">
-        <div className={`p-6 sm:p-8 rounded-3xl border backdrop-blur-sm shadow-md relative overflow-hidden transition-all ${
-          darkMode 
-            ? 'bg-slate-900/40 border-slate-800 shadow-slate-950/40' 
+        <div className={`p-6 sm:p-8 rounded-3xl border backdrop-blur-sm shadow-md relative overflow-hidden transition-all ${darkMode
+            ? 'bg-slate-900/40 border-slate-800 shadow-slate-950/40'
             : 'bg-white/35 border-white/60 shadow-slate-200/40'
-        }`}>
-          
+          }`}>
+
           {/* Header */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-300/60">
             <div className="flex items-center gap-3">
@@ -1202,19 +1180,17 @@ export default function App() {
             </div>
 
             {/* Selector */}
-            <div className={`flex items-center gap-1.5 p-1.5 rounded-2xl text-xs font-semibold border overflow-x-auto ${
-              darkMode ? 'bg-slate-950/80 border-slate-800' : 'bg-white/80 border-slate-300'
-            }`}>
+            <div className={`flex items-center gap-1.5 p-1.5 rounded-2xl text-xs font-semibold border overflow-x-auto ${darkMode ? 'bg-slate-950/80 border-slate-800' : 'bg-white/80 border-slate-300'
+              }`}>
               <button
                 onClick={() => {
                   playMechanicalSwitchSound(!soundEnabled, 'down');
                   setActiveViewport('telemetry');
                 }}
-                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${
-                  activeViewport === 'telemetry' 
-                    ? 'bg-cyan-600 text-white font-bold shadow-sm' 
+                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${activeViewport === 'telemetry'
+                    ? 'bg-cyan-600 text-white font-bold shadow-sm'
                     : darkMode ? 'text-slate-300 hover:text-white' : 'text-slate-700 hover:text-slate-950'
-                }`}
+                  }`}
               >
                 <Activity className="w-4 h-4" />
                 <span>Live eBPF Feed</span>
@@ -1231,11 +1207,10 @@ export default function App() {
                   playMechanicalSwitchSound(!soundEnabled, 'down');
                   setActiveViewport('terminal');
                 }}
-                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${
-                  activeViewport === 'terminal' 
-                    ? 'bg-cyan-600 text-white font-bold shadow-sm' 
+                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${activeViewport === 'terminal'
+                    ? 'bg-cyan-600 text-white font-bold shadow-sm'
                     : darkMode ? 'text-slate-300 hover:text-white' : 'text-slate-700 hover:text-slate-950'
-                }`}
+                  }`}
               >
                 <Terminal className="w-4 h-4" /> Install Command
               </button>
@@ -1245,11 +1220,10 @@ export default function App() {
                   playMechanicalSwitchSound(!soundEnabled, 'down');
                   setActiveViewport('architecture');
                 }}
-                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${
-                  activeViewport === 'architecture' 
-                    ? 'bg-purple-600 text-white font-bold shadow-sm' 
+                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${activeViewport === 'architecture'
+                    ? 'bg-purple-600 text-white font-bold shadow-sm'
                     : darkMode ? 'text-slate-300 hover:text-white' : 'text-slate-700 hover:text-slate-950'
-                }`}
+                  }`}
               >
                 <Layers className="w-4 h-4" /> Kernel Flow
               </button>
@@ -1259,11 +1233,10 @@ export default function App() {
                   playMechanicalSwitchSound(!soundEnabled, 'down');
                   setActiveViewport('simulator');
                 }}
-                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${
-                  activeViewport === 'simulator' 
-                    ? 'bg-emerald-600 text-white font-bold shadow-sm' 
+                className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition-all shrink-0 ${activeViewport === 'simulator'
+                    ? 'bg-emerald-600 text-white font-bold shadow-sm'
                     : darkMode ? 'text-slate-300 hover:text-white' : 'text-slate-700 hover:text-slate-950'
-                }`}
+                  }`}
               >
                 <Play className="w-4 h-4" /> Attack Simulator
               </button>
@@ -1274,11 +1247,10 @@ export default function App() {
           {activeViewport === 'telemetry' && (
             <div className="pt-6 space-y-5 text-xs font-sans relative z-10 animate-fade-in">
               {/* Top Engine Connection & Host Info Bar */}
-              <div className={`p-4 rounded-2xl border flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                engineConnected
+              <div className={`p-4 rounded-2xl border flex flex-col md:flex-row md:items-center justify-between gap-3 ${engineConnected
                   ? darkMode ? 'bg-emerald-950/20 border-emerald-500/30' : 'bg-emerald-50/60 border-emerald-200'
                   : darkMode ? 'bg-rose-950/20 border-rose-500/30' : 'bg-rose-50/60 border-rose-200'
-              }`}>
+                }`}>
                 <div className="flex items-center gap-3">
                   <div className={`w-3 h-3 rounded-full shrink-0 ${engineConnected ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
                   <div>
@@ -1286,9 +1258,8 @@ export default function App() {
                       <span className={`font-mono font-black text-xs ${engineConnected ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                         {engineConnected ? '🟢 SPECTRE KERNEL ENGINE: ONLINE' : '🔴 SPECTRE KERNEL ENGINE: OFFLINE'}
                       </span>
-                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
-                        darkMode ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-white border-slate-300 text-slate-600'
-                      }`}>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${darkMode ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-white border-slate-300 text-slate-600'
+                        }`}>
                         PORT 5001
                       </span>
                     </div>
@@ -1307,11 +1278,10 @@ export default function App() {
                       fetchTelemetry(true);
                     }}
                     disabled={isRefreshing}
-                    className={`px-3 py-1.5 rounded-xl border font-mono text-[11px] font-bold flex items-center gap-1.5 transition-all shadow-xs ${
-                      darkMode
+                    className={`px-3 py-1.5 rounded-xl border font-mono text-[11px] font-bold flex items-center gap-1.5 transition-all shadow-xs ${darkMode
                         ? 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800'
                         : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
-                    }`}
+                      }`}
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-cyan-500' : 'text-slate-400'}`} />
                     <span>{isRefreshing ? 'Polling...' : 'Refresh Feed'}</span>
@@ -1334,11 +1304,10 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className={`p-3.5 rounded-2xl border ${
-                  telemetryData.total_threats > 0
+                <div className={`p-3.5 rounded-2xl border ${telemetryData.total_threats > 0
                     ? darkMode ? 'bg-rose-950/30 border-rose-800/60' : 'bg-rose-50 border-rose-200'
                     : darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
-                }`}>
+                  }`}>
                   <div className="flex items-center justify-between text-slate-500 text-[11px] font-mono font-bold">
                     <span>NEUTRALIZED</span>
                     <ShieldAlert className={`w-3.5 h-3.5 ${telemetryData.total_threats > 0 ? 'text-rose-500 animate-pulse' : 'text-emerald-500'}`} />
@@ -1379,56 +1348,50 @@ export default function App() {
               </div>
 
               {/* Sub-Tab Navigation Bar */}
-              <div className={`flex items-center gap-1.5 p-1 rounded-xl border overflow-x-auto text-[11px] font-mono font-bold ${
-                darkMode ? 'bg-slate-950/80 border-slate-800' : 'bg-slate-100 border-slate-300'
-              }`}>
+              <div className={`flex items-center gap-1.5 p-1 rounded-xl border overflow-x-auto text-[11px] font-mono font-bold ${darkMode ? 'bg-slate-950/80 border-slate-800' : 'bg-slate-100 border-slate-300'
+                }`}>
                 <button
                   onClick={() => setTelemetrySubTab('all')}
-                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${
-                    telemetrySubTab === 'all'
+                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${telemetrySubTab === 'all'
                       ? 'bg-cyan-600 text-white shadow-xs'
                       : darkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   All Syscalls ({telemetryData.telemetry.length})
                 </button>
                 <button
                   onClick={() => setTelemetrySubTab('threats')}
-                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${
-                    telemetrySubTab === 'threats'
+                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${telemetrySubTab === 'threats'
                       ? 'bg-rose-600 text-white shadow-xs'
                       : darkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   Threat Detections ({telemetryData.telemetry.filter(t => t.is_suspicious).length})
                 </button>
                 <button
                   onClick={() => setTelemetrySubTab('fim')}
-                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${
-                    telemetrySubTab === 'fim'
+                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${telemetrySubTab === 'fim'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : darkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   FIM Tamper Logs ({telemetryData.fim_violations.length})
                 </button>
                 <button
                   onClick={() => setTelemetrySubTab('soar')}
-                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${
-                    telemetrySubTab === 'soar'
+                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${telemetrySubTab === 'soar'
                       ? 'bg-purple-600 text-white shadow-xs'
                       : darkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   SOAR Incidents ({telemetryData.soar_reports.length})
                 </button>
                 <button
                   onClick={() => setTelemetrySubTab('rules')}
-                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${
-                    telemetrySubTab === 'rules'
+                  className={`px-3 py-1.5 rounded-lg transition-all shrink-0 ${telemetrySubTab === 'rules'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : darkMode ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   Active Rules ({telemetryData.active_rules.length})
                 </button>
@@ -1438,9 +1401,8 @@ export default function App() {
               <div className="space-y-2 min-h-[220px] max-h-[420px] overflow-y-auto pr-1">
                 {/* 1. Offline Banner if Engine is Disconnected */}
                 {!engineConnected && (
-                  <div className={`p-5 rounded-2xl border space-y-3 ${
-                    darkMode ? 'bg-slate-950/70 border-rose-500/30' : 'bg-rose-50/80 border-rose-200'
-                  }`}>
+                  <div className={`p-5 rounded-2xl border space-y-3 ${darkMode ? 'bg-slate-950/70 border-rose-500/30' : 'bg-rose-50/80 border-rose-200'
+                    }`}>
                     <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 font-mono font-bold text-xs">
                       <AlertTriangle className="w-4 h-4 shrink-0" />
                       <span>SPECTRE KERNEL ENGINE IS CURRENTLY OFFLINE</span>
@@ -1459,9 +1421,8 @@ export default function App() {
                 {engineConnected && (
                   <>
                     {telemetrySubTab === 'all' && telemetryData.telemetry.length === 0 && (
-                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${
-                        darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
-                      }`}>
+                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
+                        }`}>
                         <span className="text-cyan-500 font-bold block text-sm">// RING 0 PROBES ACTIVE & LISTENING</span>
                         <p className={`text-xs ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                           0 processes executed since engine start. Run any command (e.g. <code className="text-cyan-600">ls -la</code> or <code className="text-cyan-600">curl</code>) in Linux to observe live sys_enter_execve telemetry.
@@ -1470,9 +1431,8 @@ export default function App() {
                     )}
 
                     {telemetrySubTab === 'threats' && telemetryData.telemetry.filter(t => t.is_suspicious).length === 0 && (
-                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${
-                        darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
-                      }`}>
+                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
+                        }`}>
                         <span className="text-emerald-500 font-bold block text-sm">// ZERO ACTIVE THREATS</span>
                         <p className={`text-xs ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                           System kernel is clean. Run <code className="text-rose-500 font-bold">bash tests/test_reverse_shell.sh</code> to trigger a simulated attack intercept.
@@ -1481,9 +1441,8 @@ export default function App() {
                     )}
 
                     {telemetrySubTab === 'fim' && telemetryData.fim_violations.length === 0 && (
-                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${
-                        darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
-                      }`}>
+                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
+                        }`}>
                         <span className="text-indigo-500 font-bold block text-sm">// FIM INTEGRITY VERIFIED</span>
                         <p className={`text-xs ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                           All monitored paths (/etc/hosts) match cryptographic SHA-256 baselines. No tampering detected.
@@ -1492,9 +1451,8 @@ export default function App() {
                     )}
 
                     {telemetrySubTab === 'soar' && telemetryData.soar_reports.length === 0 && (
-                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${
-                        darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
-                      }`}>
+                      <div className={`p-6 rounded-2xl border text-center font-mono space-y-2 ${darkMode ? 'bg-slate-950/50 border-slate-800' : 'bg-white/60 border-slate-200'
+                        }`}>
                         <span className="text-purple-500 font-bold block text-sm">// SOAR REPOSITORY READY</span>
                         <p className={`text-xs ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                           No mitigation incidents recorded in session. Automated SIGKILL playbook is primed on trigger.
@@ -1509,19 +1467,17 @@ export default function App() {
                   (telemetrySubTab === 'all' ? telemetryData.telemetry : telemetryData.telemetry.filter(t => t.is_suspicious)).map((ev, idx) => (
                     <div
                       key={idx}
-                      className={`p-3 rounded-2xl border font-mono text-xs transition-all ${
-                        ev.is_suspicious
+                      className={`p-3 rounded-2xl border font-mono text-xs transition-all ${ev.is_suspicious
                           ? darkMode ? 'bg-rose-950/40 border-rose-800/80 text-rose-200' : 'bg-rose-50 border-rose-300 text-rose-900 shadow-xs'
                           : darkMode ? 'bg-slate-950/70 border-slate-800 text-slate-300' : 'bg-white/80 border-slate-200 text-slate-800 shadow-xs'
-                      }`}
+                        }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
-                            ev.is_suspicious 
-                              ? 'bg-rose-600 text-white animate-pulse' 
+                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${ev.is_suspicious
+                              ? 'bg-rose-600 text-white animate-pulse'
                               : darkMode ? 'bg-cyan-950 text-cyan-400 border border-cyan-800' : 'bg-cyan-50 text-cyan-800 border border-cyan-200'
-                          }`}>
+                            }`}>
                             {ev.is_suspicious ? '🚨 THREAT' : 'SYS_EXECVE'}
                           </span>
                           <span className="font-bold text-xs">{ev.name}</span>
@@ -1531,11 +1487,10 @@ export default function App() {
 
                         <div className="flex items-center gap-2 text-[11px]">
                           {ev.entropy > 0 && (
-                            <span className={`px-2 py-0.5 rounded-md font-bold ${
-                              ev.entropy >= 7.0 
-                                ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40' 
+                            <span className={`px-2 py-0.5 rounded-md font-bold ${ev.entropy >= 7.0
+                                ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
                                 : 'bg-slate-800 text-slate-300'
-                            }`}>
+                              }`}>
                               H(X): {ev.entropy.toFixed(3)}
                             </span>
                           )}
@@ -1544,11 +1499,10 @@ export default function App() {
                               ⚡ {ev.latency_us}µs
                             </span>
                           )}
-                          <span className={`px-2 py-0.5 rounded-md font-bold ${
-                            ev.action.includes('SIGKILL') || ev.action.includes('NEUTRALIZED')
+                          <span className={`px-2 py-0.5 rounded-md font-bold ${ev.action.includes('SIGKILL') || ev.action.includes('NEUTRALIZED')
                               ? 'bg-rose-600 text-white'
                               : 'bg-emerald-600/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
-                          }`}>
+                            }`}>
                             {ev.action}
                           </span>
                           <span className="text-slate-400 text-[10px]">[{ev.timestamp}]</span>
@@ -1570,9 +1524,8 @@ export default function App() {
                 {telemetrySubTab === 'fim' && telemetryData.fim_violations.map((f, idx) => (
                   <div
                     key={idx}
-                    className={`p-3.5 rounded-2xl border font-mono text-xs ${
-                      darkMode ? 'bg-indigo-950/30 border-indigo-800/60 text-indigo-200' : 'bg-indigo-50 border-indigo-200 text-indigo-900'
-                    }`}
+                    className={`p-3.5 rounded-2xl border font-mono text-xs ${darkMode ? 'bg-indigo-950/30 border-indigo-800/60 text-indigo-200' : 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                      }`}
                   >
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
@@ -1591,9 +1544,8 @@ export default function App() {
                 {telemetrySubTab === 'soar' && telemetryData.soar_reports.map((s, idx) => (
                   <div
                     key={idx}
-                    className={`p-3.5 rounded-2xl border font-mono text-xs space-y-1.5 ${
-                      darkMode ? 'bg-slate-950/70 border-purple-800/60 text-slate-200' : 'bg-purple-50/80 border-purple-200 text-purple-950'
-                    }`}
+                    className={`p-3.5 rounded-2xl border font-mono text-xs space-y-1.5 ${darkMode ? 'bg-slate-950/70 border-purple-800/60 text-slate-200' : 'bg-purple-50/80 border-purple-200 text-purple-950'
+                      }`}
                   >
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-purple-600 dark:text-purple-400">{s.incident_id || `INCIDENT-${idx}`}</span>
@@ -1613,9 +1565,8 @@ export default function App() {
                     {telemetryData.active_rules.map((r, idx) => (
                       <div
                         key={idx}
-                        className={`p-3 rounded-2xl border font-mono text-xs space-y-1 ${
-                          darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
-                        }`}
+                        className={`p-3 rounded-2xl border font-mono text-xs space-y-1 ${darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
+                          }`}
                       >
                         <div className="flex items-center justify-between">
                           <span className="text-[10px] text-cyan-500 font-bold">{r.rule_id}</span>
@@ -1642,9 +1593,8 @@ export default function App() {
               </div>
 
               {/* Genuine Dynamic Flags Selector */}
-              <div className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-center justify-between gap-3 text-xs ${
-                darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
-              }`}>
+              <div className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-center justify-between gap-3 text-xs ${darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
+                }`}>
                 <div className="flex items-center gap-2">
                   <Sliders className="w-4 h-4 text-cyan-500" />
                   <span className={`font-mono font-bold ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
@@ -1657,17 +1607,15 @@ export default function App() {
                   <div className={`flex items-center gap-1 p-1 rounded-xl border ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-100 border-slate-300'}`}>
                     <button
                       onClick={() => setInstallMode('enforce')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${
-                        installMode === 'enforce' ? 'bg-cyan-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
-                      }`}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${installMode === 'enforce' ? 'bg-cyan-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
+                        }`}
                     >
                       --mode=enforce
                     </button>
                     <button
                       onClick={() => setInstallMode('audit')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${
-                        installMode === 'audit' ? 'bg-purple-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
-                      }`}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${installMode === 'audit' ? 'bg-purple-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
+                        }`}
                     >
                       --mode=audit
                     </button>
@@ -1677,17 +1625,15 @@ export default function App() {
                   <div className={`flex items-center gap-1 p-1 rounded-xl border ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-100 border-slate-300'}`}>
                     <button
                       onClick={() => setEntropyLevel('7.0')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${
-                        entropyLevel === '7.0' ? 'bg-emerald-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
-                      }`}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${entropyLevel === '7.0' ? 'bg-emerald-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
+                        }`}
                     >
                       --entropy=7.0
                     </button>
                     <button
                       onClick={() => setEntropyLevel('7.5')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${
-                        entropyLevel === '7.5' ? 'bg-rose-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
-                      }`}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono transition-all ${entropyLevel === '7.5' ? 'bg-rose-600 text-white shadow-sm' : darkMode ? 'text-slate-400' : 'text-slate-600'
+                        }`}
                     >
                       --entropy=7.5
                     </button>
@@ -1696,9 +1642,8 @@ export default function App() {
               </div>
 
               {/* Dynamic Flag Explanation Banner */}
-              <div className={`p-3 rounded-2xl border text-xs flex items-start gap-2.5 transition-all ${
-                darkMode ? 'bg-slate-900/50 border-slate-800 text-slate-300' : 'bg-cyan-50/70 border-cyan-200 text-cyan-950'
-              }`}>
+              <div className={`p-3 rounded-2xl border text-xs flex items-start gap-2.5 transition-all ${darkMode ? 'bg-slate-900/50 border-slate-800 text-slate-300' : 'bg-cyan-50/70 border-cyan-200 text-cyan-950'
+                }`}>
                 <Info className="w-4 h-4 text-cyan-600 shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
                   <span className="font-bold text-[11px] block font-mono text-cyan-700">
@@ -1720,9 +1665,8 @@ export default function App() {
                 </div>
               </div>
 
-              <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-mono shadow-inner ${
-                darkMode ? 'bg-slate-950 border-slate-800 text-cyan-300' : 'bg-slate-900 text-cyan-300 border-slate-800'
-              }`}>
+              <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-mono shadow-inner ${darkMode ? 'bg-slate-950 border-slate-800 text-cyan-300' : 'bg-slate-900 text-cyan-300 border-slate-800'
+                }`}>
                 <span className="text-xs font-bold break-all">
                   {getDynamicInstallCommand()}
                 </span>
@@ -1789,22 +1733,21 @@ export default function App() {
                   disabled={simState.running}
                   className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2 rounded-xl flex items-center gap-2 text-xs transition-all disabled:opacity-50 shadow-sm"
                 >
-                  <Play className="w-4 h-4 fill-white" /> 
+                  <Play className="w-4 h-4 fill-white" />
                   {simState.running ? 'Running Preview...' : 'Preview Attack Flow'}
                 </button>
               </div>
 
               <div className="space-y-2.5 min-h-[140px] text-xs font-mono py-3 px-4 rounded-2xl border bg-slate-950 text-white border-slate-800 shadow-inner">
                 {simState.logs.map((log, idx) => (
-                  <div 
-                    key={idx} 
-                    className={`flex items-start gap-2.5 ${
-                      log.includes('SIGKILL') || log.includes('ACTION') 
-                        ? 'text-rose-400 font-bold animate-pulse' 
-                        : log.includes('Entropy') 
-                        ? 'text-amber-300 font-semibold' 
-                        : 'text-cyan-300'
-                    }`}
+                  <div
+                    key={idx}
+                    className={`flex items-start gap-2.5 ${log.includes('SIGKILL') || log.includes('ACTION')
+                        ? 'text-rose-400 font-bold animate-pulse'
+                        : log.includes('Entropy')
+                          ? 'text-amber-300 font-semibold'
+                          : 'text-cyan-300'
+                      }`}
                   >
                     <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 mt-1.5 shrink-0" />
                     <span>{log}</span>
@@ -1813,9 +1756,8 @@ export default function App() {
               </div>
 
               {/* Real Linux Kernel Attack Execution Commands (Zero Mock Testing) */}
-              <div className={`p-4 rounded-2xl border space-y-3 font-mono ${
-                darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
-              }`}>
+              <div className={`p-4 rounded-2xl border space-y-3 font-mono ${darkMode ? 'bg-slate-950/60 border-slate-800' : 'bg-white/70 border-slate-200'
+                }`}>
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Terminal className="w-4 h-4 text-rose-500" />
@@ -1823,9 +1765,8 @@ export default function App() {
                       LIVE LINUX KERNEL ATTACK SCRIPTS (WSL2 / LINUX)
                     </span>
                   </div>
-                  <span className={`text-[10px] px-2 py-0.5 rounded-full border ${
-                    darkMode ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-slate-100 border-slate-300 text-slate-600'
-                  }`}>
+                  <span className={`text-[10px] px-2 py-0.5 rounded-full border ${darkMode ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-slate-100 border-slate-300 text-slate-600'
+                    }`}>
                     tests/ directory
                   </span>
                 </div>
@@ -1884,11 +1825,10 @@ export default function App() {
 
       {/* 5. BADUSB DEFENSE MATRIX (LIGHT FROST TABLE) */}
       <section id="hardware" className="py-12 px-6 max-w-5xl mx-auto relative z-10">
-        <div className={`p-8 rounded-3xl border backdrop-blur-sm shadow-md space-y-6 ${
-          darkMode 
-            ? 'bg-slate-900/25 border-slate-800/60 shadow-slate-950/30' 
+        <div className={`p-8 rounded-3xl border backdrop-blur-sm shadow-md space-y-6 ${darkMode
+            ? 'bg-slate-900/25 border-slate-800/60 shadow-slate-950/30'
             : 'bg-white/35 border-white/60 shadow-slate-200/40'
-        }`}>
+          }`}>
           <div className="flex items-center justify-between">
             <div>
               <h2 className={`text-xl font-black ${darkMode ? 'text-white' : 'text-slate-950'}`}>Universal BadUSB Hardware Mitigation</h2>
@@ -1973,25 +1913,22 @@ export default function App() {
               a: "Yes! When malicious HID hardware (e.g. Flipper Zero or USB Rubber Ducky) injects automated keystrokes to launch reverse shells or execute malicious binaries, SpectreKernel catches the sys_enter_execve syscall immediately and terminates the process tree."
             }
           ].map((faq, idx) => (
-            <div 
+            <div
               key={idx}
-              className={`rounded-2xl border transition-all overflow-hidden ${
-                darkMode ? 'bg-slate-900/30 border-slate-800' : 'bg-white/50 border-slate-200/80 shadow-sm'
-              }`}
+              className={`rounded-2xl border transition-all overflow-hidden ${darkMode ? 'bg-slate-900/30 border-slate-800' : 'bg-white/50 border-slate-200/80 shadow-sm'
+                }`}
             >
               <button
                 onClick={() => setOpenFaq(openFaq === idx ? null : idx)}
                 className="w-full p-5 text-left flex items-center justify-between gap-4 font-bold text-xs sm:text-sm select-none"
               >
                 <span className={darkMode ? 'text-white' : 'text-slate-950'}>{faq.q}</span>
-                <ChevronDown className={`w-4 h-4 shrink-0 transition-transform duration-200 ${
-                  openFaq === idx ? 'rotate-180 text-cyan-500' : 'text-slate-400'
-                }`} />
+                <ChevronDown className={`w-4 h-4 shrink-0 transition-transform duration-200 ${openFaq === idx ? 'rotate-180 text-cyan-500' : 'text-slate-400'
+                  }`} />
               </button>
               {openFaq === idx && (
-                <div className={`px-5 pb-5 text-xs leading-relaxed font-semibold border-t pt-3 ${
-                  darkMode ? 'border-slate-800 text-slate-300' : 'border-slate-200 text-slate-700'
-                }`}>
+                <div className={`px-5 pb-5 text-xs leading-relaxed font-semibold border-t pt-3 ${darkMode ? 'border-slate-800 text-slate-300' : 'border-slate-200 text-slate-700'
+                  }`}>
                   {faq.a}
                 </div>
               )}
@@ -2001,9 +1938,8 @@ export default function App() {
       </section>
 
       {/* Footer */}
-      <footer className={`border-t py-8 px-6 text-center text-xs font-sans relative z-10 font-bold ${
-        darkMode ? 'border-slate-800 text-slate-400 bg-[#070b14]' : 'border-slate-200 text-slate-500 bg-white'
-      }`}>
+      <footer className={`border-t py-8 px-6 text-center text-xs font-sans relative z-10 font-bold ${darkMode ? 'border-slate-800 text-slate-400 bg-[#070b14]' : 'border-slate-200 text-slate-500 bg-white'
+        }`}>
         <p>SpectreKernel Enterprise Security Platform © 2026 — All Rights Reserved.</p>
       </footer>
     </div>
