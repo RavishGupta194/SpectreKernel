@@ -87,6 +87,7 @@ WM_SYSKEYUP = 0x0105
 WM_CLOSE = 0x0010
 
 ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+LRESULT = ctypes.c_ssize_t
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [
@@ -98,11 +99,18 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 HOOKPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_longlong,
+    LRESULT,
     ctypes.c_int,
     wintypes.WPARAM,
     wintypes.LPARAM
 )
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 
 # ---------------------------------------------------------------------------
 # Attack Detection Heuristics
