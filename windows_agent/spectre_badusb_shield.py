@@ -120,6 +120,8 @@ kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = ctypes.c_int
 
 ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 LRESULT = ctypes.c_ssize_t
@@ -767,7 +769,7 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
 
     try:
         msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) != 0:
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == WM_APP_REHOOK:
                 if hook:
                     user32.UnhookWindowsHookEx(hook)
@@ -784,9 +786,11 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
             user32.UnhookWindowsHookEx(hook)
         if mutex_handle:
             kernel32.CloseHandle(mutex_handle)
+        print("[+] Spectre Host Shield Cleanly Detached.", flush=True)
         if log_fp:
+            sys.stdout = sys.__stdout__
+            sys.stderr = sys.__stderr__
             log_fp.close()
-        print("[+] Spectre Host Shield Cleanly Detached.")
 
 if __name__ == "__main__":
     main()

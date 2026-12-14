@@ -232,10 +232,35 @@ def test_session_allow_and_quarantine_state():
             and store.evaluate_device(unknown_usb) == "BLOCKED"
         )
 
+        # Verify self-triggered PnP disable removal does NOT fire on_device_removed
+        removed_cb_calls = []
+        mon_pnp = HardwareTrustMonitor(
+            store=store,
+            on_device_removed=lambda hd, inst: removed_cb_calls.append(inst),
+            auto_pnp_disable=False,
+        )
+        mon_pnp.handle_map[777001] = unknown_usb
+        mon_pnp._prompted_instances.add(unknown_usb.instance_id)
+        mon_pnp._pnp_quarantined.add(unknown_usb.instance_id)
+        mon_pnp._process_raw_removal(777001)
+        pnp_keep_prompt_ok = (
+            len(removed_cb_calls) == 0
+            and unknown_usb.instance_id in mon_pnp._prompted_instances
+        )
+
+        # Physical unplug (not in _pnp_quarantined) SHOULD fire on_device_removed
+        mon_pnp.handle_map[777002] = unknown_usb
+        mon_pnp._pnp_quarantined.discard(unknown_usb.instance_id)
+        mon_pnp._process_raw_removal(777002)
+        physical_unplug_ok = (
+            removed_cb_calls == [unknown_usb.instance_id]
+            and unknown_usb.instance_id not in mon_pnp._prompted_instances
+        )
+
         return log_test(
             "Session-Allow vs Persistent Quarantine State",
-            locked_initially and session_ok and blocked_ok,
-            "Session allow unlocks without disk write; block re-locks & persists",
+            locked_initially and session_ok and blocked_ok and pnp_keep_prompt_ok and physical_unplug_ok,
+            "Session allow, block persist, PnP prompt preservation & physical unplug verified",
         )
 
 

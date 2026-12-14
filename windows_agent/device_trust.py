@@ -605,6 +605,7 @@ class HardwareTrustMonitor:
         self.known_net_ids: Set[str] = set()
         self._prompted_instances: Set[str] = set()
         self._session_allowed: Set[str] = set()
+        self._pnp_quarantined: Set[str] = set()
 
         self._hwnd = None
         self._thread: Optional[threading.Thread] = None
@@ -676,8 +677,13 @@ class HardwareTrustMonitor:
         def _quarantine_and_notify():
             pnp_disabled = False
             if self.auto_pnp_disable and desc.transport == "USB":
+                with self._lock:
+                    self._pnp_quarantined.add(desc.instance_id)
                 ok, _ = set_device_enabled(desc.instance_id, enabled=False)
                 pnp_disabled = ok
+                if not ok:
+                    with self._lock:
+                        self._pnp_quarantined.discard(desc.instance_id)
             if self.on_untrusted_device:
                 self.on_untrusted_device(desc, status, pnp_disabled)
 
@@ -691,6 +697,7 @@ class HardwareTrustMonitor:
             self.store.set_decision(desc, decision)
 
         with self._lock:
+            self._pnp_quarantined.discard(desc.instance_id)
             if allow:
                 self._session_allowed.add(desc.instance_id.upper())
                 if desc.bt_identity:
@@ -747,14 +754,18 @@ class HardwareTrustMonitor:
 
     def _process_raw_removal(self, h_device: int) -> None:
         removed_inst = None
+        is_self_pnp_disable = False
         with self._lock:
             removed = self.handle_map.pop(h_device, None)
             self.trusted_handles.discard(h_device)
             self.untrusted_handles.discard(h_device)
             if removed:
                 removed_inst = removed.instance_id
-                self._prompted_instances.discard(removed_inst)
-        if self.on_device_removed:
+                is_self_pnp_disable = removed_inst in self._pnp_quarantined
+                if not is_self_pnp_disable:
+                    self._prompted_instances.discard(removed_inst)
+        # Do not auto-close the user's approval dialog if removal was caused by our own pnputil disable
+        if self.on_device_removed and not is_self_pnp_disable:
             self.on_device_removed(h_device, removed_inst)
 
     def _process_raw_input(self, lparam: int) -> None:
