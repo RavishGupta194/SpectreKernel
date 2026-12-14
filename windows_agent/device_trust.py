@@ -748,10 +748,28 @@ class HardwareTrustMonitor:
             ok, msg = set_device_enabled(desc.instance_id, enabled=False)
             return ok, msg or "Blocked in software lockdown"
 
+    def is_instance_present_or_quarantined(self, desc: DeviceDescriptor) -> bool:
+        with self._lock:
+            if desc.instance_id in self._pnp_quarantined:
+                return True
+            if desc.device_kind == "USB_NET":
+                return desc.instance_id in self.known_net_ids
+            return any(m.instance_id == desc.instance_id for m in self.handle_map.values())
+
     def _check_new_usb_network_adapters(self) -> None:
-        for net_desc in enumerate_usb_network_adapters():
-            if net_desc.instance_id not in self.known_net_ids:
-                self.known_net_ids.add(net_desc.instance_id)
+        current_adapters = enumerate_usb_network_adapters()
+        current_ids = {a.instance_id for a in current_adapters}
+
+        with self._lock:
+            # Clear unplugged USB NICs so replugging them later triggers detection again
+            removed_nets = self.known_net_ids - current_ids
+            for rid in removed_nets:
+                if rid not in self._pnp_quarantined:
+                    self._prompted_instances.discard(rid)
+            self.known_net_ids = current_ids
+
+        for net_desc in current_adapters:
+            if net_desc.instance_id not in self._prompted_instances:
                 status = self._effective_status(net_desc)
                 if status in ("UNTRUSTED", "BLOCKED"):
                     self._handle_untrusted_found(net_desc, status)
@@ -824,7 +842,7 @@ class HardwareTrustMonitor:
         if msg == WM_INPUT:
             self._process_raw_input(lparam)
             return 0
-        if msg == WM_DEVICECHANGE and wparam in (DBT_DEVICEARRIVAL, DBT_DEVNODES_CHANGED):
+        if msg == WM_DEVICECHANGE and wparam in (DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED):
             self._check_new_usb_network_adapters()
         elif msg == WM_POWERBROADCAST and wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
             threading.Thread(target=self._handle_resume_or_unlock, args=("POWER_RESUME",), daemon=True).start()

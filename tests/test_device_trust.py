@@ -271,10 +271,27 @@ def test_session_allow_and_quarantine_state():
             dt_mod.describe_raw_keyboard = orig_desc_fn
         fail_closed_ok = (seen_during_lookup == [True])
 
+        # Verify 2 simultaneous untrusted dongles stay locked even if 1st is allowed
+        mon_multi = HardwareTrustMonitor(store=store, auto_pnp_disable=False)
+        d1 = DeviceDescriptor(instance_id=r"HID\VID_AAAA&PID_0001\001", device_kind="KEYBOARD", transport="USB", h_device=111)
+        d2 = DeviceDescriptor(instance_id=r"HID\VID_BBBB&PID_0002\002", device_kind="KEYBOARD", transport="USB", h_device=222)
+        mon_multi.handle_map[111] = d1
+        mon_multi.handle_map[222] = d2
+        mon_multi.untrusted_handles.update({111, 222})
+        mon_multi.apply_user_decision(d1, allow=True, persist=False)
+        still_locked_on_second = mon_multi.is_lockdown_active() and (not mon_multi.is_handle_trusted(222))
+        mon_multi.apply_user_decision(d2, allow=True, persist=False)
+        unlocked_after_both = not mon_multi.is_lockdown_active()
+
+        # Verify queued prompt presence check skips unplugged device
+        mon_multi.handle_map.pop(222, None)
+        absent_skipped = not mon_multi.is_instance_present_or_quarantined(d2)
+        present_kept = mon_multi.is_instance_present_or_quarantined(d1)
+
         return log_test(
             "Session-Allow vs Persistent Quarantine State",
-            locked_initially and session_ok and blocked_ok and pnp_keep_prompt_ok and physical_unplug_ok and fail_closed_ok,
-            "Session allow, block persist, PnP prompt preservation, unplug & fail-closed verified",
+            locked_initially and session_ok and blocked_ok and pnp_keep_prompt_ok and physical_unplug_ok and fail_closed_ok and still_locked_on_second and unlocked_after_both and absent_skipped and present_kept,
+            "Multi-dongle lock, stale prompt skip, PnP prompt & fail-closed verified",
         )
 
 

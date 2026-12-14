@@ -671,7 +671,8 @@ def _approval_prompt_worker():
     while True:
         desc, status, pnp_disabled = approval_queue.get()
         try:
-            if gui_prompts_enabled and tk is not None:
+            still_relevant = True if trust_monitor is None else trust_monitor.is_instance_present_or_quarantined(desc)
+            if gui_prompts_enabled and tk is not None and still_relevant:
                 _show_mouse_approval_dialog(desc, status, pnp_disabled)
         except Exception:
             pass
