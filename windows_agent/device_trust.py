@@ -38,6 +38,17 @@ DEFAULT_TRUST_FILE = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "logs", "trusted_devices.json")
 )
 
+
+def get_default_trust_file() -> str:
+    """
+    Uses a root/admin-protected directory (%ProgramData%\\SpectreKernel) when elevated
+    so unprivileged user processes cannot tamper with trusted_devices.json.
+    """
+    if IS_WINDOWS and is_admin():
+        prog_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        return os.path.join(prog_data, "SpectreKernel", "trusted_devices.json")
+    return DEFAULT_TRUST_FILE
+
 # Win32 Raw Input & Device Notification Constants
 RIM_TYPEMOUSE = 0
 RIM_TYPEKEYBOARD = 1
@@ -189,7 +200,7 @@ class TrustedDeviceStore:
     """
 
     def __init__(self, store_path: Optional[str] = None):
-        self.store_path = store_path or DEFAULT_TRUST_FILE
+        self.store_path = store_path or get_default_trust_file()
         self._lock = threading.Lock()
         self.devices: Dict[str, dict] = {}
         self.load()
@@ -221,6 +232,16 @@ class TrustedDeviceStore:
             }
             with open(self.store_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
+            # Harden Admin allowlist in %ProgramData% against unprivileged writes
+            if IS_WINDOWS and is_admin() and "ProgramData" in self.store_path:
+                try:
+                    subprocess.run(
+                        ["icacls", parent, "/inheritance:r", "/grant:r", "Administrators:(OI)(CI)F", "SYSTEM:(OI)(CI)F", "Users:(OI)(CI)R"],
+                        capture_output=True,
+                        timeout=4,
+                    )
+                except Exception:
+                    pass
 
     def _find_record(self, desc: DeviceDescriptor) -> Optional[dict]:
         key = desc.instance_id.upper()
@@ -736,6 +757,12 @@ class HardwareTrustMonitor:
                     self._handle_untrusted_found(net_desc, status)
 
     def _process_raw_arrival(self, h_device: int) -> None:
+        # Fail-closed immediately before PnP/cfgmgr32 lookups so 0 keys slip through
+        was_trusted = self.is_handle_trusted(h_device)
+        if not was_trusted:
+            with self._lock:
+                self.untrusted_handles.add(h_device)
+
         desc = describe_raw_keyboard(h_device)
         if not desc:
             return
@@ -874,7 +901,7 @@ def _cli_main() -> None:
     parser = argparse.ArgumentParser(description="SpectreKernel v2.0 Hardware Device Trust Utility")
     parser.add_argument("--list", action="store_true", help="List keyboards and USB network adapters with trust status")
     parser.add_argument("--enroll", action="store_true", help="Interactively enroll or block external devices")
-    parser.add_argument("--store", default=DEFAULT_TRUST_FILE, help="Path to trusted_devices.json")
+    parser.add_argument("--store", default=None, help="Path to trusted_devices.json")
     args = parser.parse_args()
 
     store = TrustedDeviceStore(args.store)

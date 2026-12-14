@@ -45,10 +45,10 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from device_trust import (
-    DEFAULT_TRUST_FILE,
     DeviceDescriptor,
     HardwareTrustMonitor,
     TrustedDeviceStore,
+    get_default_trust_file,
     is_admin,
 )
 
@@ -276,6 +276,9 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
 
             if now < suppress_until:
                 return 1
+            elif pressed_vks and len(key_history) > 0 and (now - key_history[-1]) > 2.0:
+                # Clear stale key-down states missed across UAC/LockScreen focus transitions
+                pressed_vks.clear()
 
             if not is_autorepeat:
                 if len(key_history) > 0:
@@ -443,7 +446,27 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         pady=6,
     ).pack(side="right", padx=4)
 
-    root.protocol("WM_DELETE_WINDOW", lambda: _choose(False, False))
+    def _on_window_close():
+        if pnp_disabled or desc.device_kind != "KEYBOARD":
+            _choose(False, False)
+        else:
+            # In software lockdown, closing without deciding would strand the user without keyboard input
+            status_lbl.config(
+                text="Action required: Unplug the device or click Allow / Trust / Block above.",
+                fg="#fbbf24",
+            )
+
+    status_lbl = tk.Label(
+        root,
+        text="",
+        font=("Segoe UI", 8, "bold"),
+        fg="#fbbf24",
+        bg="#0f172a",
+        padx=16,
+    )
+    status_lbl.pack(anchor="w")
+
+    root.protocol("WM_DELETE_WINDOW", _on_window_close)
     with _prompt_lock:
         _active_prompt["root"] = root
         _active_prompt["instance_id"] = desc.instance_id
@@ -470,6 +493,7 @@ def _on_device_removed(_h_device, removed_instance_id):
 
 
 def _on_wake_or_unlock(reason: str):
+    pressed_vks.clear()
     print(f"[*] Re-checked hardware trust & refreshing keyboard hook ({reason}).", flush=True)
     if _main_hook_tid:
         user32.PostThreadMessageW(_main_hook_tid, WM_APP_REHOOK, 0, 0)
@@ -699,7 +723,7 @@ def main():
     parser.add_argument("--no-start", action="store_true", help="Used with --install-service to skip immediate start")
     parser.add_argument("--uninstall-service", action="store_true", help="Stop and remove the silent auto-start background service")
     parser.add_argument("--status", action="store_true", help="Check whether the background shield is active")
-    parser.add_argument("--store", default=DEFAULT_TRUST_FILE, help="Path to trusted_devices.json")
+    parser.add_argument("--store", default=None, help="Path to trusted_devices.json")
     args = parser.parse_args()
 
     if args.status:
@@ -720,7 +744,7 @@ def main():
         sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
-    trust_store = TrustedDeviceStore(args.store)
+    trust_store = TrustedDeviceStore(args.store or get_default_trust_file())
     trust_monitor = HardwareTrustMonitor(
         store=trust_store,
         on_untrusted_device=_on_untrusted_hardware,

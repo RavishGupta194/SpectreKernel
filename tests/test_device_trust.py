@@ -257,10 +257,24 @@ def test_session_allow_and_quarantine_state():
             and unknown_usb.instance_id not in mon_pnp._prompted_instances
         )
 
+        # Verify _process_raw_arrival fails closed immediately before PnP lookup returns
+        seen_during_lookup = []
+        import device_trust as dt_mod
+        orig_desc_fn = dt_mod.describe_raw_keyboard
+        def _spy_describe(hd):
+            seen_during_lookup.append(mon_pnp.is_lockdown_active())
+            return orig_desc_fn(hd)
+        dt_mod.describe_raw_keyboard = _spy_describe
+        try:
+            mon_pnp._process_raw_arrival(666001)
+        finally:
+            dt_mod.describe_raw_keyboard = orig_desc_fn
+        fail_closed_ok = (seen_during_lookup == [True])
+
         return log_test(
             "Session-Allow vs Persistent Quarantine State",
-            locked_initially and session_ok and blocked_ok and pnp_keep_prompt_ok and physical_unplug_ok,
-            "Session allow, block persist, PnP prompt preservation & physical unplug verified",
+            locked_initially and session_ok and blocked_ok and pnp_keep_prompt_ok and physical_unplug_ok and fail_closed_ok,
+            "Session allow, block persist, PnP prompt preservation, unplug & fail-closed verified",
         )
 
 
