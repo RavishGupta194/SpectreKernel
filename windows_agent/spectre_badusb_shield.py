@@ -19,6 +19,8 @@ Features:
 import argparse
 import sys
 import os
+import subprocess
+import tempfile
 import time
 import json
 import ctypes
@@ -28,6 +30,7 @@ import queue
 import urllib.request
 import urllib.error
 import winsound
+from xml.sax.saxutils import escape as xml_escape
 from collections import deque
 
 try:
@@ -51,6 +54,28 @@ from device_trust import (
 
 LOGS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "logs"))
 NODE_TOKEN_FILE = os.path.join(LOGS_DIR, "node_auth.token")
+SHIELD_LOG_FILE = os.path.join(LOGS_DIR, "badusb_shield.log")
+TASK_NAME = "SpectreKernelBadUSBShield"
+MUTEX_NAME = r"Local\SpectreKernelBadUSBShield"
+WM_APP_REHOOK = 0x8001
+ERROR_ALREADY_EXISTS = 183
+
+
+def _configure_background_logging(force_file=False):
+    """Redirects stdout/stderr to a size-capped log file when running windowless via pythonw.exe."""
+    if not force_file and sys.stdout is not None and sys.stderr is not None:
+        return None
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    try:
+        if os.path.exists(SHIELD_LOG_FILE) and os.path.getsize(SHIELD_LOG_FILE) > 2 * 1024 * 1024:
+            with open(SHIELD_LOG_FILE, "w", encoding="utf-8") as f:
+                f.write("[*] Rotated badusb_shield.log (>2MB)\n")
+        log_fp = open(SHIELD_LOG_FILE, "a", encoding="utf-8", buffering=1)
+        sys.stdout = log_fp
+        sys.stderr = log_fp
+        return log_fp
+    except OSError:
+        return None
 
 
 def get_node_token():
@@ -78,6 +103,7 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 # ---------------------------------------------------------------------------
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+shell32 = ctypes.WinDLL('shell32', use_last_error=True)
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
@@ -85,6 +111,15 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_CLOSE = 0x0010
+
+kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
 
 ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 LRESULT = ctypes.c_ssize_t
@@ -132,6 +167,9 @@ approval_queue = queue.Queue(maxsize=32)
 trust_store = None
 trust_monitor = None
 gui_prompts_enabled = True
+_prompt_lock = threading.Lock()
+_active_prompt = {"root": None, "instance_id": None}
+_main_hook_tid = 0
 
 def send_alert_to_dashboard(
     attack_desc,
@@ -404,7 +442,203 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     ).pack(side="right", padx=4)
 
     root.protocol("WM_DELETE_WINDOW", lambda: _choose(False, False))
-    root.mainloop()
+    with _prompt_lock:
+        _active_prompt["root"] = root
+        _active_prompt["instance_id"] = desc.instance_id
+    try:
+        root.mainloop()
+    finally:
+        with _prompt_lock:
+            if _active_prompt["root"] is root:
+                _active_prompt["root"] = None
+                _active_prompt["instance_id"] = None
+
+
+def _on_device_removed(_h_device, removed_instance_id):
+    if not removed_instance_id:
+        return
+    with _prompt_lock:
+        root = _active_prompt.get("root")
+        active_id = _active_prompt.get("instance_id")
+        if root is not None and active_id == removed_instance_id:
+            try:
+                root.after(0, root.destroy)
+            except Exception:
+                pass
+
+
+def _on_wake_or_unlock(reason: str):
+    print(f"[*] Re-checked hardware trust & refreshing keyboard hook ({reason}).", flush=True)
+    if _main_hook_tid:
+        user32.PostThreadMessageW(_main_hook_tid, WM_APP_REHOOK, 0, 0)
+
+
+def _get_pythonw_path() -> str:
+    candidate = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return candidate if os.path.exists(candidate) else sys.executable
+
+
+def _build_task_xml(pythonw_path: str, script_path: str, work_dir: str, user_id: str) -> str:
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>SpectreKernel v2.0 Silent Background BadUSB and USB/BT Device Trust Shield</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{xml_escape(user_id)}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{xml_escape(user_id)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{xml_escape(pythonw_path)}</Command>
+      <Arguments>"{xml_escape(script_path)}" --background</Arguments>
+      <WorkingDirectory>{xml_escape(work_dir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _elevate_self(args_list) -> bool:
+    """Re-launches the current script once with UAC prompt for service setup."""
+    params = subprocess.list2cmdline([os.path.abspath(__file__)] + args_list)
+    rc = shell32.ShellExecuteW(None, "runas", sys.executable, params, os.getcwd(), 1)
+    return rc > 32
+
+
+def _stop_running_shields() -> int:
+    stopped = 0
+    if psutil is None:
+        return stopped
+    self_pid = os.getpid()
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        pid = proc.info.get("pid")
+        if not pid or pid == self_pid:
+            continue
+        cmd = " ".join(proc.info.get("cmdline") or []).lower()
+        if "spectre_badusb_shield.py" in cmd and "--install-service" not in cmd and "--uninstall-service" not in cmd and "--status" not in cmd:
+            try:
+                psutil.Process(pid).terminate()
+                stopped += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    return stopped
+
+
+def install_background_service(start_now: bool = True) -> int:
+    if not is_admin():
+        print("[*] Requesting one-time Administrator approval to register silent startup protection...")
+        if _elevate_self(["--install-service"] + ([] if start_now else ["--no-start"])):
+            print("[+] UAC prompt launched. Once approved, SpectreKernel runs silently on every login with zero terminal window.")
+            return 0
+        print("[-] Elevation cancelled or failed.")
+        return 1
+
+    script_path = os.path.abspath(__file__)
+    work_dir = os.path.abspath(os.path.join(os.path.dirname(script_path), ".."))
+    pythonw_path = _get_pythonw_path()
+    domain = os.environ.get("USERDOMAIN", "")
+    user = os.environ.get("USERNAME", "")
+    user_id = f"{domain}\\{user}" if domain else user
+
+    xml_text = _build_task_xml(pythonw_path, script_path, work_dir, user_id)
+    with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-16", delete=False) as tf:
+        tf.write(xml_text)
+        xml_path = tf.name
+
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            print(f"[-] Failed to register scheduled task: {(res.stderr or res.stdout).strip()}")
+            return 1
+        print(f"[+] Registered silent background service '{TASK_NAME}' (RunLevel: Highest, AtLogOn).")
+
+        if start_now:
+            _stop_running_shields()
+            time.sleep(0.4)
+            run_res = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME], capture_output=True, text=True, timeout=10)
+            if run_res.returncode == 0:
+                print(f"[+] SpectreKernel BadUSB Shield is now RUNNING silently in the background.")
+                print(f"    Log file: {SHIELD_LOG_FILE}")
+            else:
+                print(f"[!] Task registered, manual start output: {(run_res.stderr or run_res.stdout).strip()}")
+        return 0
+    finally:
+        try:
+            os.remove(xml_path)
+        except OSError:
+            pass
+
+
+def uninstall_background_service() -> int:
+    if not is_admin():
+        print("[*] Requesting Administrator approval to remove background service...")
+        if _elevate_self(["--uninstall-service"]):
+            return 0
+        print("[-] Elevation cancelled or failed.")
+        return 1
+
+    stopped = _stop_running_shields()
+    res = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True, text=True, timeout=10)
+    if res.returncode == 0:
+        print(f"[+] Uninstalled background service '{TASK_NAME}' and stopped {stopped} process(es).")
+        return 0
+    print(f"[-] Could not remove task '{TASK_NAME}': {(res.stderr or res.stdout).strip()}")
+    return 1
+
+
+def print_service_status() -> int:
+    running = False
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    err = ctypes.get_last_error()
+    if handle:
+        if err == ERROR_ALREADY_EXISTS:
+            running = True
+        kernel32.CloseHandle(handle)
+
+    task_res = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME], capture_output=True, text=True, timeout=6)
+    registered = (task_res.returncode == 0)
+    print(f"SpectreKernel BadUSB Shield Active in Memory : {running}")
+    print(f"Silent Startup Service Registered           : {registered} ({TASK_NAME})")
+    print(f"Background Log File                         : {SHIELD_LOG_FILE}")
+    return 0
 
 
 def _approval_prompt_worker():
@@ -453,19 +687,43 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
 def main():
-    global trust_store, trust_monitor, gui_prompts_enabled
+    global trust_store, trust_monitor, gui_prompts_enabled, _main_hook_tid
 
     parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
     parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
     parser.add_argument("--no-pnp", action="store_true", help="Disable Admin pnputil device disabling")
+    parser.add_argument("--background", action="store_true", help="Redirect logs to file for silent background execution")
+    parser.add_argument("--install-service", action="store_true", help="Install silent auto-start background service (Highest privileges)")
+    parser.add_argument("--no-start", action="store_true", help="Used with --install-service to skip immediate start")
+    parser.add_argument("--uninstall-service", action="store_true", help="Stop and remove the silent auto-start background service")
+    parser.add_argument("--status", action="store_true", help="Check whether the background shield is active")
     parser.add_argument("--store", default=DEFAULT_TRUST_FILE, help="Path to trusted_devices.json")
     args = parser.parse_args()
+
+    if args.status:
+        sys.exit(print_service_status())
+    if args.install_service:
+        sys.exit(install_background_service(start_now=(not args.no_start)))
+    if args.uninstall_service:
+        sys.exit(uninstall_background_service())
+
+    log_fp = _configure_background_logging(force_file=args.background)
+
+    mutex_handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if mutex_handle and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        print("[*] SpectreKernel BadUSB Shield is already running in the background. Exiting duplicate instance.")
+        kernel32.CloseHandle(mutex_handle)
+        if log_fp:
+            log_fp.close()
+        sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
     trust_store = TrustedDeviceStore(args.store)
     trust_monitor = HardwareTrustMonitor(
         store=trust_store,
         on_untrusted_device=_on_untrusted_hardware,
+        on_device_removed=_on_device_removed,
+        on_wake_or_unlock=_on_wake_or_unlock,
         auto_pnp_disable=(not args.no_pnp),
     )
 
@@ -473,12 +731,12 @@ def main():
 =============================================================================
 🛡️ SPECTRE HOST SHIELD v2.0 | USB/BT TRUST + KEYSTROKE GUARD
 =============================================================================
-[*] Status: ACTIVE | Admin PnP Quarantine: {is_admin() and not args.no_pnp}
+[*] Time: {time.strftime('%Y-%m-%d %H:%M:%S')} | Admin PnP Quarantine: {is_admin() and not args.no_pnp}
 [*] Trust Allowlist: {trust_store.store_path}
 [*] Defense Layers:
     1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)
     2. Keystroke Burst Guard (<30ms inter-key latency + auto-repeat filter)
-    3. Suspicious Process Watcher (psutil cmdline monitor)
+    3. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit
     4. Authenticated Telemetry: http://localhost:5001/api/v1/event
 -----------------------------------------------------------------------------
 Scanning attached devices (external USB/BT devices require explicit trust)...
@@ -493,7 +751,7 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
     for desc, status in findings:
         print(f"  [{status:<14}] {desc.device_kind:<8} | {desc.transport:<9} | {desc.vid_pid or 'N/A':<9} | {desc.friendly_name}")
 
-    # Install Low-Level Keyboard Hook (hMod=0 for WH_KEYBOARD_LL global hook)
+    _main_hook_tid = kernel32.GetCurrentThreadId()
     hook_callback = HOOKPROC(low_level_keyboard_handler)
     hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, hook_callback, 0, 0)
 
@@ -501,20 +759,33 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
         err = ctypes.get_last_error()
         print(f"[-] Error installing Windows hook: Error Code {err}")
         trust_monitor.stop()
+        if mutex_handle:
+            kernel32.CloseHandle(mutex_handle)
         sys.exit(1)
 
-    print("[+] Windows WH_KEYBOARD_LL + Raw Input Device Monitor Active. Press Ctrl+C to stop.")
+    print("[+] Windows WH_KEYBOARD_LL + Raw Input Device Monitor Active.", flush=True)
 
     try:
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) != 0:
+            if msg.message == WM_APP_REHOOK:
+                if hook:
+                    user32.UnhookWindowsHookEx(hook)
+                hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, hook_callback, 0, 0)
+                print(f"[*] Refreshed WH_KEYBOARD_LL hook (handle={hook}).", flush=True)
+                continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     except KeyboardInterrupt:
         print("\n[*] Unhooking Windows input listener...")
     finally:
         trust_monitor.stop()
-        user32.UnhookWindowsHookEx(hook)
+        if hook:
+            user32.UnhookWindowsHookEx(hook)
+        if mutex_handle:
+            kernel32.CloseHandle(mutex_handle)
+        if log_fp:
+            log_fp.close()
         print("[+] Spectre Host Shield Cleanly Detached.")
 
 if __name__ == "__main__":

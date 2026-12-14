@@ -52,6 +52,8 @@ RIDEV_DEVNOTIFY = 0x00002000
 WM_INPUT = 0x00FF
 WM_INPUT_DEVICE_CHANGE = 0x00FE
 WM_DEVICECHANGE = 0x0219
+WM_POWERBROADCAST = 0x0218
+WM_WTSSESSION_CHANGE = 0x02B1
 WM_DESTROY = 0x0002
 
 GIDC_ARRIVAL = 1
@@ -60,6 +62,12 @@ GIDC_REMOVAL = 2
 DBT_DEVICEARRIVAL = 0x8000
 DBT_DEVICEREMOVECOMPLETE = 0x8004
 DBT_DEVNODES_CHANGED = 0x0007
+
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+WTS_SESSION_UNLOCK = 0x8
+NOTIFY_FOR_THIS_SESSION = 0
 
 NET_CLASS_GUID = "{4D36E972-E325-11CE-BFC1-08002BE10318}"
 CM_GETIDLIST_FILTER_CLASS = 0x00000200
@@ -296,12 +304,17 @@ if IS_WINDOWS:
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
     _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
 
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
     _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    _wtsapi32.WTSRegisterSessionNotification.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _wtsapi32.WTSRegisterSessionNotification.restype = wintypes.BOOL
+    _wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wintypes.HWND]
+    _wtsapi32.WTSUnRegisterSessionNotification.restype = wintypes.BOOL
 
     _user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     _user32.DefWindowProcW.restype = LRESULT
@@ -575,12 +588,14 @@ class HardwareTrustMonitor:
         self,
         store: Optional[TrustedDeviceStore] = None,
         on_untrusted_device: Optional[Callable[[DeviceDescriptor, str, bool], None]] = None,
-        on_device_removed: Optional[Callable[[int], None]] = None,
+        on_device_removed: Optional[Callable[[int, Optional[str]], None]] = None,
+        on_wake_or_unlock: Optional[Callable[[str], None]] = None,
         auto_pnp_disable: bool = True,
     ):
         self.store = store or TrustedDeviceStore()
         self.on_untrusted_device = on_untrusted_device
         self.on_device_removed = on_device_removed
+        self.on_wake_or_unlock = on_wake_or_unlock
         self.auto_pnp_disable = auto_pnp_disable
 
         self._lock = threading.Lock()
@@ -649,19 +664,25 @@ class HardwareTrustMonitor:
         return findings
 
     def _handle_untrusted_found(self, desc: DeviceDescriptor, status: str) -> None:
-        pnp_disabled = False
-        if self.auto_pnp_disable and desc.transport == "USB":
-            ok, _ = set_device_enabled(desc.instance_id, enabled=False)
-            pnp_disabled = ok
-
         should_notify = False
         with self._lock:
             if desc.instance_id not in self._prompted_instances:
                 self._prompted_instances.add(desc.instance_id)
                 should_notify = True
 
-        if should_notify and self.on_untrusted_device:
-            self.on_untrusted_device(desc, status, pnp_disabled)
+        if not should_notify:
+            return
+
+        def _quarantine_and_notify():
+            pnp_disabled = False
+            if self.auto_pnp_disable and desc.transport == "USB":
+                ok, _ = set_device_enabled(desc.instance_id, enabled=False)
+                pnp_disabled = ok
+            if self.on_untrusted_device:
+                self.on_untrusted_device(desc, status, pnp_disabled)
+
+        # Execute pnputil off the Win32 WndProc thread while WH_KEYBOARD_LL lock is already active
+        threading.Thread(target=_quarantine_and_notify, daemon=True, name="spectre-pnp-quarantine").start()
 
     def apply_user_decision(self, desc: DeviceDescriptor, allow: bool, persist: bool) -> Tuple[bool, str]:
         """Applies user Allow/Block choice from mouse-clickable approval prompt."""
@@ -725,14 +746,16 @@ class HardwareTrustMonitor:
             self._handle_untrusted_found(desc, status)
 
     def _process_raw_removal(self, h_device: int) -> None:
+        removed_inst = None
         with self._lock:
             removed = self.handle_map.pop(h_device, None)
             self.trusted_handles.discard(h_device)
             self.untrusted_handles.discard(h_device)
             if removed:
-                self._prompted_instances.discard(removed.instance_id)
+                removed_inst = removed.instance_id
+                self._prompted_instances.discard(removed_inst)
         if self.on_device_removed:
-            self.on_device_removed(h_device)
+            self.on_device_removed(h_device, removed_inst)
 
     def _process_raw_input(self, lparam: int) -> None:
         header = RAWINPUTHEADER()
@@ -765,10 +788,27 @@ class HardwareTrustMonitor:
             return 0
         if msg == WM_DEVICECHANGE and wparam in (DBT_DEVICEARRIVAL, DBT_DEVNODES_CHANGED):
             self._check_new_usb_network_adapters()
+        elif msg == WM_POWERBROADCAST and wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+            threading.Thread(target=self._handle_resume_or_unlock, args=("POWER_RESUME",), daemon=True).start()
+            return 1
+        elif msg == WM_WTSSESSION_CHANGE and wparam == WTS_SESSION_UNLOCK:
+            threading.Thread(target=self._handle_resume_or_unlock, args=("SESSION_UNLOCK",), daemon=True).start()
+            return 0
         elif msg == WM_DESTROY:
+            try:
+                _wtsapi32.WTSUnRegisterSessionNotification(hwnd)
+            except Exception:
+                pass
             _user32.PostQuitMessage(0)
             return 0
         return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _handle_resume_or_unlock(self, reason: str) -> None:
+        """Re-audits attached hardware and refreshes hooks after OS sleep or lock screen."""
+        time.sleep(0.5)
+        self.scan_initial_devices()
+        if self.on_wake_or_unlock:
+            self.on_wake_or_unlock(reason)
 
     def start(self) -> bool:
         if not IS_WINDOWS or self._running:
@@ -793,13 +833,15 @@ class HardwareTrustMonitor:
         )
         _user32.RegisterClassExW(ctypes.byref(cls))
 
+        # Top-level hidden window (parent=None) receives WM_POWERBROADCAST and WTS session unlock
         hwnd = _user32.CreateWindowExW(
-            0, cls_name, "SpectreDeviceTrust", 0, 0, 0, 0, 0, wintypes.HWND(-3), None, hinst, None
+            0, cls_name, "SpectreDeviceTrust", 0, 0, 0, 0, 0, None, None, hinst, None
         )
         self._hwnd = hwnd
         if hwnd:
             rid = RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd)
             _user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE))
+            _wtsapi32.WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
         self._ready_event.set()
 
         if not hwnd:

@@ -247,12 +247,16 @@ def test_live_windows_raw_input_monitor():
             "Skipped Win32 window test on non-Windows host",
         )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = TrustedDeviceStore(os.path.join(tmpdir, "trusted_devices.json"))
+    import spectre_badusb_shield as shield
+
+    with tempfile.TemporaryDirectory() as td:
+        store = TrustedDeviceStore(os.path.join(td, "trusted_devices.json"))
         alerts = []
+        wake_events = []
         mon = HardwareTrustMonitor(
             store=store,
             on_untrusted_device=lambda d, s, p: alerts.append((d.instance_id, s, p)),
+            on_wake_or_unlock=lambda r: wake_events.append(r),
             auto_pnp_disable=False,
         )
         started = mon.start()
@@ -260,13 +264,24 @@ def test_live_windows_raw_input_monitor():
         raw_kbds = enumerate_raw_keyboards()
         mon.stop()
 
+        xml = shield._build_task_xml(
+            r"C:\Python\pythonw.exe",
+            r"C:\Proj\spectre_badusb_shield.py",
+            r"C:\Proj",
+            r"DOMAIN\User",
+        )
+        xml_ok = (
+            "<RunLevel>HighestAvailable</RunLevel>" in xml
+            and "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml
+            and "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" in xml
+        )
+
         all_internal = all(d.transport == "INTERNAL" for d in raw_kbds if not store.devices)
-        # Ensure monitor runs cleanly and finds >=1 physical/internal keyboard on Windows
-        ok = started and len(raw_kbds) >= 1 and len(findings) >= 1
+        ok = started and len(raw_kbds) >= 1 and len(findings) >= 1 and xml_ok
         return log_test(
-            "Live Win32 Raw Input Monitor & Scan",
+            "Live Win32 Raw Input & Service XML",
             ok,
-            f"started={started}, keyboards={len(raw_kbds)}, alerts={len(alerts)}, all_internal={all_internal}",
+            f"started={started}, keyboards={len(raw_kbds)}, alerts={len(alerts)}, all_internal={all_internal}, xml={xml_ok}",
         )
 
 
