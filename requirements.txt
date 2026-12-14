@@ -1,0 +1,7 @@
+# Python dependencies for SpectreKernel daemon, tests, and Windows agent
+psutil>=5.9.0
+
+# Note: On Linux / WSL2, the eBPF compiler bindings (bcc) are installed via OS packages:
+#   Ubuntu/Debian: sudo apt-get install -y bpfcc-tools python3-bcc linux-headers-$(uname -r)
+#   Fedora/RHEL:   sudo dnf install -y bcc-tools python3-bcc kernel-devel-$(uname -r)
+#   Arch Linux:    sudo pacman -S bcc bcc-tools python-bcc linux-headers
