@@ -510,7 +510,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
 
     b_sess = tk.Button(
         btn_frame,
-        text="Allow This Session",
+        text="Allow Until Unplug",
         command=lambda: _choose(True, False),
         bg="#d97706",
         fg="white",

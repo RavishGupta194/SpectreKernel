@@ -808,7 +808,7 @@ class HardwareTrustMonitor:
 
     def _effective_status(self, desc: DeviceDescriptor) -> str:
         status = self.store.evaluate_device(desc)
-        if status == "UNTRUSTED":
+        if status in ("UNTRUSTED", "BLOCKED"):
             with self._lock:
                 if desc.instance_id.upper() in self._session_allowed or (
                     desc.bt_identity and desc.bt_identity.upper() in self._session_allowed
@@ -1031,6 +1031,7 @@ class HardwareTrustMonitor:
                     if inst_key in self.known_pnp_present_blocked or desc.instance_id in self._prompted_instances:
                         was_tracked_present = True
                     self.known_pnp_present_blocked.discard(inst_key)
+                    self._session_allowed.discard(inst_key)
                     self._prompted_instances.discard(desc.instance_id)
                     self._prompted_instances.discard(inst_key)
                     self._pnp_quarantined.discard(desc.instance_id)
@@ -1127,6 +1128,11 @@ class HardwareTrustMonitor:
                 is_self_pnp_disable = removed_inst in self._pnp_quarantined
                 if not is_self_pnp_disable:
                     self._prompted_instances.discard(removed_inst)
+                    self._prompted_instances.discard(removed_inst.upper())
+                    # Temporary "Allow Until Unplug" permission must expire on physical USB removal
+                    if removed.transport == "USB":
+                        self._session_allowed.discard(removed_inst.upper())
+                        self.known_pnp_present_blocked.discard(removed_inst.upper())
         # Do not auto-close the user's approval dialog if removal was caused by our own pnputil disable
         if self.on_device_removed and not is_self_pnp_disable:
             self.on_device_removed(h_device, removed_inst)

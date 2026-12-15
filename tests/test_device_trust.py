@@ -438,12 +438,12 @@ def test_mouse_monitor_rule():
             h_device=701,
         )
         usb_mouse = DeviceDescriptor(
-            instance_id=r"HID\VID_17EF&PID_60FF&COL01\6&29D65F21&4&0000",
+            instance_id=r"HID\VID_9999&PID_0001&COL01\6&TESTMOUSE&0&0000",
             device_kind="MOUSE",
             transport="USB",
-            vid="17EF",
-            pid="60FF",
-            friendly_name="2.4G Wireless Mouse Dongle",
+            vid="9999",
+            pid="0001",
+            friendly_name="Synthetic 2.4G Wireless Mouse",
             h_device=702,
         )
 
@@ -576,7 +576,15 @@ def test_pnp_replug_popups_and_admin_mouse_lock():
                     and events[1] == (dongle.instance_id, "BLOCKED", True)
                 )
 
-            # 5. Service XML forwards --monitor-mice & --store cleanly (Windows module uses winsound/windll)
+            # 5. Allow Until Unplug even when BLOCK was saved -> active only until physical unplug
+            mon.apply_user_decision(dongle, allow=True, persist=False, prompt_uac=False)
+            mon.handle_map[20] = dongle
+            allowed_during_plug = mon._effective_status(dongle) == "ALLOW_SESSION"
+            mon._process_raw_removal(20)
+            expired_after_unplug = mon._effective_status(dongle) == "BLOCKED"
+            session_expire_ok = allowed_during_plug and expired_after_unplug
+
+            # 6. Service XML forwards --monitor-mice & --store cleanly (Windows module uses winsound/windll)
             xml_ok = True
             if IS_WINDOWS:
                 sys.path.insert(0, os.path.join(PROJECT_ROOT, "windows_agent"))
@@ -597,11 +605,11 @@ def test_pnp_replug_popups_and_admin_mouse_lock():
             dt_mod.is_device_present_in_pnp = orig_pres
             dt_mod.is_device_pnp_disabled = orig_dis
 
-        ok = arrival_locked and replug_ok and xml_ok
+        ok = arrival_locked and replug_ok and session_expire_ok and xml_ok
         return log_test(
             "Admin Arrival Mouse Lock, Blocked Replug Popups & Task XML",
             ok,
-            f"arrival_locked={arrival_locked}, replug_ok={replug_ok}, events={len(events)}, xml_ok={xml_ok}",
+            f"arrival_locked={arrival_locked}, replug_ok={replug_ok}, session_expire={session_expire_ok}, events={len(events)}, xml_ok={xml_ok}",
         )
 
 
