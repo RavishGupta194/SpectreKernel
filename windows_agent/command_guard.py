@@ -52,8 +52,10 @@ TERMINAL_PROCESS_NAMES = frozenset({
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
+    "powershell_ise.exe",
     "windowsterminal.exe",
     "wt.exe",
+    "openconsole.exe",
     "conhost.exe",
     "wsl.exe",
     "ubuntu.exe",
@@ -80,6 +82,11 @@ VK_MENU = 0x12
 VK_CAPITAL = 0x14
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_END = 0x23
+VK_HOME = 0x24
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
+VK_DELETE = 0x2E
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
 VK_LSHIFT = 0xA0
@@ -88,6 +95,7 @@ VK_LCONTROL = 0xA2
 VK_RCONTROL = 0xA3
 VK_LMENU = 0xA4
 VK_RMENU = 0xA5
+VK_PACKET = 0xE7
 
 _SHIFT_MAP_DIGITS = {
     ord("0"): ")", ord("1"): "!", ord("2"): "@", ord("3"): "#", ord("4"): "$",
@@ -118,19 +126,19 @@ _PS_CONCAT_RE = re.compile(r"(['\"])([A-Za-z0-9_\-:.\\/]{1,16})\1\s*\+\s*(['\"])
 _CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9\-|&<>])")
 
 _STEALTH_PS_RE = re.compile(
-    r"\b(?:powershell|pwsh)(?:\.exe)?\b.*?(?:-w(?:in(?:d(?:o(?:w(?:s(?:t(?:y(?:l(?:e)?)?)?)?)?)?)?)?)?\s*hidden|-nop(?:rofile)?.*?(?:-enc?|-encodedcommand|iex|frombase64string|downloadstring|irm\b|iwr\b))",
+    r"\b(?:powershell|pwsh)(?:\.exe)?\b.*?(?:-w(?:in(?:d(?:o(?:w(?:s(?:t(?:y(?:l(?:e)?)?)?)?)?)?)?)?)?\s*(?:hidden|1\b)|-nop(?:rofile)?.*?(?:-enc?|-encodedcommand|iex|frombase64string|downloadstring|irm\b|iwr\b))",
     re.I,
 )
 _DL_SRC_RE = re.compile(
-    r"\b(?:irm|iwr|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|net\.webclient|xmlhttp|bitsadmin|certutil)\b|\b(?:curl|wget)\b",
+    r"\b(?:irm|iwr|invoke-webrequest|invoke-restmethod|downloadstring|downloaddata|downloadfile|net\.webclient|xmlhttp|bitsadmin|certutil)\b|\b(?:curl|wget)\b",
     re.I,
 )
 _EXEC_SINK_RE = re.compile(
-    r"(?:\|\s*(?:iex|invoke-expression|sh|bash|zsh|pwsh|powershell|python3?)\b|\biex\s*[\(\$\"']|\binvoke-expression\b|\bstart-process\b|\-urlcache\b.*http|https?://.*\.(?:ps1|bat|cmd|vbs|exe|sh)\b)",
+    r"(?:\|\s*(?:iex|invoke-expression|sh|bash|zsh|pwsh|powershell|python3?)\b|\biex\s*[\(\$\"']|\binvoke-expression\b|\[scriptblock\]::create\b|reflection\.assembly\]::load\b|\bstart-process\b|(?:-urlcache\b.*http|http.*-urlcache\b)|-decode\b.*\.(?:exe|dll|ps1|bat|vbs|hta)\b|https?://.*\.(?:ps1|bat|cmd|vbs|exe|sh)\b)",
     re.I,
 )
 _MSHTA_LOLBIN_RE = re.compile(
-    r"\b(?:mshta(?:\.exe)?\s+(?:https?://|vbscript:|javascript:)|regsvr32(?:\.exe)?\s+/s\s+/n\s+/u\s+/i:https?://|rundll32(?:\.exe)?\s+javascript:|forfiles\s+/p.*powershell)",
+    r"\b(?:mshta(?:\.exe)?\s+(?:https?://|vbscript:|javascript:|\\\\[^\\\s]+\\)|regsvr32(?:\.exe)?\s+/s\s+/n\s+/u\s+/i:https?://|rundll32(?:\.exe)?\s+javascript:|forfiles\s+/p.*powershell|wmic(?:\.exe)?\s+process\s+call\s+create\b.*\b(?:powershell|pwsh|cmd|mshta|wscript|cscript)\b|python(?:3(?:\.\d+)?)?(?:\.exe)?\b.*?(?:urlopen|urllib\.request|requests\.get).*?(?:\bexec\s*\(|\beval\s*\())",
     re.I,
 )
 _DEFENDER_TAMPER_RE = re.compile(
@@ -196,7 +204,7 @@ def normalize_and_decode_command(raw_cmd: str) -> Tuple[str, List[str]]:
 
     deobf = text.replace("`", "")
     deobf = _CARET_ESCAPE_RE.sub(r"\1", deobf)
-    for _ in range(3):
+    for _ in range(24):
         nxt = _PS_CONCAT_RE.sub(r"\1\2\4\1", deobf)
         if nxt == deobf:
             break
@@ -230,7 +238,7 @@ def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str
     if _DL_SRC_RE.search(target) and _EXEC_SINK_RE.search(target):
         reasons.append("Download-and-execute cradle (irm/iwr/curl/certutil + iex/shell)")
     if _MSHTA_LOLBIN_RE.search(target):
-        reasons.append("Living-off-the-land remote script proxy (mshta/regsvr32/rundll32)")
+        reasons.append("Living-off-the-land script proxy (mshta/regsvr32/wmic/python-dl)")
     if _DEFENDER_TAMPER_RE.search(target):
         reasons.append("Security / Defender / Firewall / ShadowCopy tampering")
     if _CRED_EXFIL_RE.search(target):
@@ -259,13 +267,15 @@ def extract_features(
     if not combined_text:
         return feats
 
-    words = _TOKEN_RE.findall(combined_text)[:120]
+    tok_src = combined_text if len(combined_text) <= 3000 else (combined_text[:1500] + " " + combined_text[-1500:])
+    words = _TOKEN_RE.findall(tok_src)[:140]
     for i, tok in enumerate(words):
         feats[f"w:{tok}"] = 1.0
         if i + 1 < len(words):
             feats[f"w2:{tok} {words[i + 1]}"] = 1.0
 
-    compact = re.sub(r"\s+", " ", combined_text[:450]).strip()
+    c_src = combined_text if len(combined_text) <= 800 else (combined_text[:400] + " " + combined_text[-400:])
+    compact = re.sub(r"\s+", " ", c_src).strip()
     if len(compact) >= 3:
         for i in range(len(compact) - 2):
             feats[f"c3:{compact[i:i + 3]}"] = 1.0
@@ -504,6 +514,7 @@ class PreEnterCommandGuard:
         self.on_blocked_command = on_blocked_command
 
         self._buffer: List[str] = []
+        self._cursor: int = 0
         self._dts: Deque[float] = deque(maxlen=64)
         self._last_hwnd: int = 0
         self._last_key_ts: float = 0.0
@@ -521,6 +532,7 @@ class PreEnterCommandGuard:
 
     def clear_buffer(self) -> None:
         self._buffer.clear()
+        self._cursor = 0
         self._dts.clear()
 
     def _is_caps_locked(self) -> bool:
@@ -602,6 +614,7 @@ class PreEnterCommandGuard:
         is_autorepeat: bool = False,
         context_override: Optional[Tuple[int, bool, str]] = None,
         caps_override: Optional[bool] = None,
+        scan_code: int = 0,
     ) -> Optional[CommandVerdict]:
         """
         Processes a single WM_KEYDOWN event. Returns a blocking CommandVerdict ONLY
@@ -634,7 +647,8 @@ class PreEnterCommandGuard:
             self._last_hwnd = hwnd
             self._last_key_ts = 0.0
 
-        if self._last_key_ts and (ts - self._last_key_ts) > 20.0:
+        # Allow multi-minute DuckyScript DELAY pauses inside the same focused window
+        if self._last_key_ts and (ts - self._last_key_ts) > 180.0:
             self.clear_buffer()
 
         if ctrl_down and vk == ord("C"):
@@ -672,13 +686,35 @@ class PreEnterCommandGuard:
         if ctrl_down or alt_down or win_down:
             return None
 
+        if vk == VK_HOME:
+            self._cursor = 0
+            return None
+        if vk == VK_END:
+            self._cursor = len(self._buffer)
+            return None
+        if vk == VK_LEFT:
+            self._cursor = max(0, self._cursor - 1)
+            return None
+        if vk == VK_RIGHT:
+            self._cursor = min(len(self._buffer), self._cursor + 1)
+            return None
+        if vk == VK_DELETE:
+            if 0 <= self._cursor < len(self._buffer):
+                del self._buffer[self._cursor]
+            return None
         if vk == VK_BACK:
-            if self._buffer:
-                self._buffer.pop()
+            if self._cursor > 0 and self._buffer:
+                self._cursor -= 1
+                del self._buffer[self._cursor]
             return None
 
-        caps_on = caps_override if caps_override is not None else self._is_caps_locked()
-        ch = _vk_to_char(vk, shift_down=shift_down, caps_on=caps_on)
-        if ch is not None and len(self._buffer) < 4096:
-            self._buffer.append(ch)
+        if vk == VK_PACKET and scan_code:
+            ch = chr(scan_code) if 32 <= scan_code <= 0x10FFFF else None
+        else:
+            caps_on = caps_override if caps_override is not None else self._is_caps_locked()
+            ch = _vk_to_char(vk, shift_down=shift_down, caps_on=caps_on)
+
+        if ch is not None and len(self._buffer) < 16384:
+            self._buffer.insert(self._cursor, ch)
+            self._cursor += 1
         return None

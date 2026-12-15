@@ -291,6 +291,7 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
                     pressed_vks,
                     now=time.monotonic(),
                     is_autorepeat=is_autorepeat,
+                    scan_code=int(kb_struct.scanCode),
                 )
                 if verdict is not None and verdict.action == "BLOCK":
                     total_attacks_blocked += 1
