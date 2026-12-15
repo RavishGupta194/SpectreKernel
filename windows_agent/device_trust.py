@@ -86,6 +86,10 @@ CM_GETIDLIST_FILTER_CLASS = 0x00000200
 CM_GETIDLIST_FILTER_PRESENT = 0x00000100
 CM_DRP_DEVICEDESC = 0x00000001
 CM_DRP_FRIENDLYNAME = 0x0000000D
+CM_PROB_DISABLED = 22
+DN_HAS_PROBLEM = 0x00000400
+SEE_MASK_NOCLOSEPROCESS = 0x00000040
+SW_HIDE = 0
 
 _USB_VID_PID_RE = re.compile(r"VID_([0-9A-Fa-f]{4}).*?PID_([0-9A-Fa-f]{4})")
 _BT_VID_PID_RE = re.compile(r"VID&([0-9A-Fa-f]{4,6}).*?PID&([0-9A-Fa-f]{4})")
@@ -449,6 +453,34 @@ if IS_WINDOWS:
             ("u", RID_DEVICE_INFO_UNION),
         ]
 
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", wintypes.LPVOID),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    _shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    _shell32.ShellExecuteExW.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
 
 def is_admin() -> bool:
     if not IS_WINDOWS:
@@ -638,31 +670,79 @@ def enumerate_usb_network_adapters() -> List[DeviceDescriptor]:
     return adapters
 
 
-def set_device_enabled(instance_id: str, enabled: bool) -> Tuple[bool, str]:
+def is_device_pnp_disabled(instance_id: str) -> bool:
+    """Checks via cfgmgr32 whether a PnP device currently has CM_PROB_DISABLED (22)."""
+    if not IS_WINDOWS or not instance_id:
+        return False
+    devinst = wintypes.DWORD(0)
+    if _cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(devinst), ctypes.c_wchar_p(instance_id), 0) != 0:
+        return False
+    status = wintypes.ULONG(0)
+    problem = wintypes.ULONG(0)
+    if _cfgmgr32.CM_Get_DevNode_Status(ctypes.byref(status), ctypes.byref(problem), devinst, 0) != 0:
+        return False
+    return bool(status.value & DN_HAS_PROBLEM) and int(problem.value) == CM_PROB_DISABLED
+
+
+def set_device_enabled(instance_id: str, enabled: bool, prompt_uac: bool = False) -> Tuple[bool, str]:
     """
     Disables or re-enables a specific HID leaf or network adapter via pnputil.
-    Requires Administrator privileges; returns (False, reason) when unprivileged.
-    Never targets parent USB composite hubs so combo-dongle mice keep working.
+    Requires Administrator privileges (directly or via user-approved UAC prompt when prompt_uac=True).
+    Never targets parent USB composite hubs so built-in touchpads/other devices keep working.
     """
     if not IS_WINDOWS:
         return False, "PnP control only supported on Windows"
-    if not is_admin():
-        return False, "Administrator privileges required for PnP device quarantine"
-    if not instance_id:
-        return False, "Missing device instance ID"
+    if not instance_id or any(ch in instance_id for ch in ('"', "\r", "\n", "\x00")):
+        return False, "Missing or invalid device instance ID"
 
     verb = "/enable-device" if enabled else "/disable-device"
+    if is_admin():
+        try:
+            res = subprocess.run(
+                ["pnputil", verb, instance_id],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            output = (res.stdout or res.stderr or "").strip()
+            if res.returncode == 3010:
+                return False, "Windows requires a restart (exit 3010) for this PnP change"
+            return res.returncode == 0, output
+        except Exception as exc:
+            return False, str(exc)
+
+    if not prompt_uac:
+        return False, "Administrator privileges required for PnP device quarantine"
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = "pnputil.exe"
+    sei.lpParameters = subprocess.list2cmdline([verb, instance_id])
+    sei.nShow = SW_HIDE
+
+    if not _shell32.ShellExecuteExW(ctypes.byref(sei)):
+        err = ctypes.get_last_error()
+        if err == 1223:
+            return False, "UAC Administrator prompt was cancelled"
+        return False, f"UAC elevation failed (Win32 error {err})"
+
     try:
-        res = subprocess.run(
-            ["pnputil", verb, instance_id],
-            capture_output=True,
-            text=True,
-            timeout=6,
-        )
-        output = (res.stdout or res.stderr or "").strip()
-        return res.returncode == 0, output
-    except Exception as exc:
-        return False, str(exc)
+        wait_rc = _kernel32.WaitForSingleObject(sei.hProcess, 15000)
+        if wait_rc != 0:
+            return False, "Timed out waiting for elevated pnputil"
+        exit_code = wintypes.DWORD(1)
+        _kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code))
+        rc = int(exit_code.value)
+        if rc == 0:
+            return True, f"Elevated pnputil {verb} succeeded"
+        if rc == 3010:
+            return False, "Windows requires a restart (exit 3010) before this mouse driver disables"
+        return False, f"Elevated pnputil {verb} failed (exit code {rc})"
+    finally:
+        if sei.hProcess:
+            _kernel32.CloseHandle(sei.hProcess)
 
 
 # ---------------------------------------------------------------------------
@@ -771,8 +851,11 @@ class HardwareTrustMonitor:
 
         def _quarantine_and_notify():
             pnp_disabled = False
-            # Skip auto-PnP disable for external mice on arrival so pointer stays available for popup choice
-            if self.auto_pnp_disable and desc.transport == "USB" and desc.device_kind != "MOUSE":
+            # Allow arrival auto-PnP disable for keyboards/NICs or previously BLOCKED mice when elevated
+            should_auto_pnp = self.auto_pnp_disable and desc.transport == "USB" and (
+                desc.device_kind != "MOUSE" or status == "BLOCKED"
+            )
+            if should_auto_pnp:
                 with self._lock:
                     self._pnp_quarantined.add(desc.instance_id)
                 ok, _ = set_device_enabled(desc.instance_id, enabled=False)
@@ -786,13 +869,20 @@ class HardwareTrustMonitor:
         # Execute pnputil off the Win32 WndProc thread while WH_KEYBOARD_LL lock is already active
         threading.Thread(target=_quarantine_and_notify, daemon=True, name="spectre-pnp-quarantine").start()
 
-    def apply_user_decision(self, desc: DeviceDescriptor, allow: bool, persist: bool) -> Tuple[bool, str]:
+    def apply_user_decision(
+        self,
+        desc: DeviceDescriptor,
+        allow: bool,
+        persist: bool,
+        prompt_uac: bool = False,
+    ) -> Tuple[bool, str]:
         """Applies user Allow/Block choice from mouse-clickable approval prompt."""
         decision = "ALLOW" if allow else "BLOCK"
         if persist:
             self.store.set_decision(desc, decision)
 
         with self._lock:
+            was_quarantined = desc.instance_id in self._pnp_quarantined
             self._pnp_quarantined.discard(desc.instance_id)
             if allow:
                 self._session_allowed.add(desc.instance_id.upper())
@@ -818,11 +908,27 @@ class HardwareTrustMonitor:
                     self.trusted_handles.discard(desc.h_device)
 
         if allow:
-            ok, msg = set_device_enabled(desc.instance_id, enabled=True)
-            return True, msg or "Allowed"
+            need_enable = was_quarantined or is_device_pnp_disabled(desc.instance_id)
+            if is_admin() or need_enable:
+                ok, msg = set_device_enabled(
+                    desc.instance_id,
+                    enabled=True,
+                    prompt_uac=(prompt_uac and need_enable),
+                )
+                return (True if not need_enable else ok), (msg or "Allowed")
+            return True, "Allowed"
+
         if persist or (self.auto_pnp_disable and desc.device_kind != "MOUSE"):
-            ok, msg = set_device_enabled(desc.instance_id, enabled=False)
-            return ok, msg or "Blocked in software lockdown"
+            # Guard against GIDC_REMOVAL auto-closing the UI thread while pnputil runs
+            with self._lock:
+                self._pnp_quarantined.add(desc.instance_id)
+            ok, msg = set_device_enabled(desc.instance_id, enabled=False, prompt_uac=prompt_uac)
+            if not ok:
+                with self._lock:
+                    self._pnp_quarantined.discard(desc.instance_id)
+                if desc.device_kind == "KEYBOARD":
+                    return False, f"Blocked in software lockdown ({msg})"
+            return ok, msg or "Blocked"
         return True, "Alert dismissed for session"
 
     def is_instance_present_or_quarantined(self, desc: DeviceDescriptor) -> bool:
@@ -1025,8 +1131,14 @@ def _cli_main() -> None:
     parser.add_argument("--list", action="store_true", help="List keyboards and USB network adapters with trust status")
     parser.add_argument("--enroll", action="store_true", help="Interactively enroll or block external devices")
     parser.add_argument("--monitor-mice", action="store_true", help="Include mouse / touchpad HID devices")
+    parser.add_argument("--enable", metavar="INSTANCE_ID", help="Re-enable a previously disabled PnP device ID (uses Admin/UAC)")
     parser.add_argument("--store", default=None, help="Path to trusted_devices.json")
     args = parser.parse_args()
+
+    if args.enable:
+        ok, msg = set_device_enabled(args.enable, enabled=True, prompt_uac=True)
+        print(f"{'[+]' if ok else '[-]'} PnP enable ({args.enable}): {msg or ('OK' if ok else 'Failed')}")
+        sys.exit(0 if ok else 1)
 
     store = TrustedDeviceStore(args.store)
     devices = enumerate_raw_devices(include_mice=args.monitor_mice) + enumerate_usb_network_adapters()
@@ -1053,6 +1165,8 @@ def _cli_main() -> None:
         ans = input("Trust this device? [a=Allow / b=Block / s=Skip]: ").strip().lower()
         if ans == "a":
             store.set_decision(d, "ALLOW")
+            if is_device_pnp_disabled(d.instance_id):
+                set_device_enabled(d.instance_id, enabled=True, prompt_uac=True)
             print("  -> Saved as ALLOW")
         elif ans == "b":
             store.set_decision(d, "BLOCK")

@@ -380,7 +380,12 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     elif desc.device_kind == "KEYBOARD":
         lines.append("Quarantine Mode: Software keyboard input lockdown active (use mouse/touchpad).")
     elif desc.device_kind == "MOUSE":
-        lines.append("Mouse Monitor Mode: Built-in touchpad & keyboard remain active so you can click Allow/Block.")
+        if not is_admin() and trust_monitor.auto_pnp_disable:
+            lines.append("Mouse Monitor Mode: Built-in touchpad & keyboard stay active. Clicking Block asks UAC to disable this mouse driver.")
+        elif not trust_monitor.auto_pnp_disable:
+            lines.append("Mouse Monitor Mode (--no-pnp): Alert/logging only; PnP driver block is disabled.")
+        else:
+            lines.append("Mouse Monitor Mode (Admin): Clicking Block disables this mouse driver immediately.")
     if clone_risk:
         lines.append("WARNING: VID:PID matches another enrolled USB device (possible clone or port swap)!")
     if desc.device_kind == "USB_NET":
@@ -411,11 +416,86 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     btn_frame = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
     btn_frame.pack(fill="x")
 
-    def _choose(allow: bool, persist: bool):
-        trust_monitor.apply_user_decision(desc, allow=allow, persist=persist)
-        root.destroy()
+    buttons = []
 
-    tk.Button(
+    def _set_buttons_state(state: str):
+        for btn in buttons:
+            try:
+                btn.config(state=state)
+            except Exception:
+                pass
+
+    def _choose(allow: bool, persist: bool):
+        _set_buttons_state("disabled")
+        if not allow and persist:
+            status_lbl.config(
+                text="Applying PnP quarantine (click YES on UAC prompt if shown)...",
+                fg="#fbbf24",
+            )
+
+            def _block_worker():
+                ok, msg = trust_monitor.apply_user_decision(
+                    desc,
+                    allow=False,
+                    persist=True,
+                    prompt_uac=trust_monitor.auto_pnp_disable,
+                )
+
+                def _finish_block():
+                    if ok:
+                        print(
+                            f"[+] Hardware PnP driver disabled: {desc.instance_id}\n"
+                            f"    To re-enable later: python windows_agent\\device_trust.py --enable \"{desc.instance_id}\"",
+                            flush=True,
+                        )
+                        root.destroy()
+                    elif desc.device_kind == "KEYBOARD":
+                        print(f"[*] Keyboard kept in WH_KEYBOARD_LL software lockdown ({msg}).", flush=True)
+                        root.destroy()
+                    else:
+                        _set_buttons_state("normal")
+                        status_lbl.config(
+                            text=f"Driver NOT blocked ({msg}). Click 'Block / Quarantine' and approve UAC, or [X] to dismiss.",
+                            fg="#f87171",
+                        )
+
+                try:
+                    root.after(0, _finish_block)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_block_worker, daemon=True, name="spectre-uac-block").start()
+            return
+
+        if allow:
+            status_lbl.config(text="Applying trust decision...", fg="#38bdf8")
+
+        def _allow_worker():
+            ok, msg = trust_monitor.apply_user_decision(
+                desc,
+                allow=allow,
+                persist=persist,
+                prompt_uac=(allow and trust_monitor.auto_pnp_disable),
+            )
+
+            def _finish_allow():
+                if allow and not ok:
+                    _set_buttons_state("normal")
+                    status_lbl.config(
+                        text=f"Saved trust, but PnP re-enable failed ({msg}).",
+                        fg="#f87171",
+                    )
+                else:
+                    root.destroy()
+
+            try:
+                root.after(0, _finish_allow)
+            except Exception:
+                pass
+
+        threading.Thread(target=_allow_worker, daemon=True, name="spectre-allow-decision").start()
+
+    b_block = tk.Button(
         btn_frame,
         text="Block / Quarantine",
         command=lambda: _choose(False, True),
@@ -424,9 +504,11 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         font=("Segoe UI", 9, "bold"),
         padx=10,
         pady=6,
-    ).pack(side="left", padx=4)
+    )
+    b_block.pack(side="left", padx=4)
+    buttons.append(b_block)
 
-    tk.Button(
+    b_sess = tk.Button(
         btn_frame,
         text="Allow This Session",
         command=lambda: _choose(True, False),
@@ -435,9 +517,11 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         font=("Segoe UI", 9, "bold"),
         padx=10,
         pady=6,
-    ).pack(side="left", padx=4)
+    )
+    b_sess.pack(side="left", padx=4)
+    buttons.append(b_sess)
 
-    tk.Button(
+    b_trust = tk.Button(
         btn_frame,
         text="Trust Permanently",
         command=lambda: _choose(True, True),
@@ -446,7 +530,9 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         font=("Segoe UI", 9, "bold"),
         padx=10,
         pady=6,
-    ).pack(side="right", padx=4)
+    )
+    b_trust.pack(side="right", padx=4)
+    buttons.append(b_trust)
 
     def _on_window_close():
         if pnp_disabled or desc.device_kind != "KEYBOARD":
@@ -465,6 +551,9 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         fg="#fbbf24",
         bg="#0f172a",
         padx=16,
+        pady=6,
+        wraplength=540,
+        justify="left",
     )
     status_lbl.pack(anchor="w")
 
@@ -684,7 +773,12 @@ def _approval_prompt_worker():
 
 def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
     timestamp = time.strftime("%H:%M:%S")
-    mode = "PnP Device Disabled (Admin)" if pnp_disabled else "Software Input Quarantine (WH_KEYBOARD_LL)"
+    if pnp_disabled:
+        mode = "PnP Device Disabled (Admin)"
+    elif desc.device_kind == "KEYBOARD":
+        mode = "Software Input Quarantine (WH_KEYBOARD_LL)"
+    else:
+        mode = "Alert Open (Clicking Block triggers Admin PnP Quarantine)"
     print(f"\n[!] 🚨 [{timestamp}] UNTRUSTED {desc.transport} {desc.device_kind} DETECTED!", flush=True)
     print(f"    ├─ Name: {desc.friendly_name}", flush=True)
     print(f"    ├─ VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}", flush=True)

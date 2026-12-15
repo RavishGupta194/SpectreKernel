@@ -32,6 +32,8 @@ from device_trust import (
     classify_transport,
     enumerate_raw_devices,
     enumerate_raw_keyboards,
+    is_admin,
+    is_device_pnp_disabled,
     extract_bt_identity,
     extract_usb_parent_id,
     extract_vid_pid,
@@ -454,7 +456,12 @@ def test_mouse_monitor_rule():
         mon.apply_user_decision(usb_mouse, allow=False, persist=False)
         dismissed_lockdown = mon.is_lockdown_active()
 
-        mon.apply_user_decision(usb_mouse, allow=True, persist=True)
+        # Without Admin/UAC, persisting BLOCK on a fake/non-PnP mouse must report False honestly (not pretend blocked)
+        block_ok, block_msg = mon.apply_user_decision(usb_mouse, allow=False, persist=True, prompt_uac=False)
+        honest_block_report = (not block_ok) if not is_admin() else True
+        pad_disabled = is_device_pnp_disabled(internal_pad.instance_id)
+
+        allow_ok, _ = mon.apply_user_decision(usb_mouse, allow=True, persist=True, prompt_uac=False)
         enrolled_status = store.evaluate_device(usb_mouse)
 
         raw_mouse_ok = True
@@ -468,13 +475,16 @@ def test_mouse_monitor_rule():
             and len(events) == 1
             and events[0][0].device_kind == "MOUSE"
             and not dismissed_lockdown
+            and honest_block_report
+            and not pad_disabled
+            and allow_ok
             and enrolled_status == "ALLOW_ENROLLED"
             and raw_mouse_ok
         )
         return log_test(
             "Mouse Monitor Rule (--monitor-mice) Non-Locking Alert",
             ok,
-            f"internal={internal_status}, usb={usb_status}, events={len(events)}, lockdown={dismissed_lockdown}, enrolled={enrolled_status}",
+            f"internal={internal_status}, usb={usb_status}, honest_block={honest_block_report}, lockdown={dismissed_lockdown}, enrolled={enrolled_status}",
         )
 
 
