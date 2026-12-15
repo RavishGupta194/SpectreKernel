@@ -379,6 +379,8 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         lines.append("Quarantine Mode: Hardware HID driver disabled via pnputil (Admin).")
     elif desc.device_kind == "KEYBOARD":
         lines.append("Quarantine Mode: Software keyboard input lockdown active (use mouse/touchpad).")
+    elif desc.device_kind == "MOUSE":
+        lines.append("Mouse Monitor Mode: Built-in touchpad & keyboard remain active so you can click Allow/Block.")
     if clone_risk:
         lines.append("WARNING: VID:PID matches another enrolled USB device (possible clone or port swap)!")
     if desc.device_kind == "USB_NET":
@@ -719,6 +721,7 @@ def main():
     parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
     parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
     parser.add_argument("--no-pnp", action="store_true", help="Disable Admin pnputil device disabling")
+    parser.add_argument("--monitor-mice", action="store_true", help="Prompt on external mouse/dongle insertion without locking keyboard or touchpad")
     parser.add_argument("--background", action="store_true", help="Redirect logs to file for silent background execution")
     parser.add_argument("--install-service", action="store_true", help="Install silent auto-start background service (Highest privileges)")
     parser.add_argument("--no-start", action="store_true", help="Used with --install-service to skip immediate start")
@@ -752,13 +755,14 @@ def main():
         on_device_removed=_on_device_removed,
         on_wake_or_unlock=_on_wake_or_unlock,
         auto_pnp_disable=(not args.no_pnp),
+        monitor_mice=args.monitor_mice,
     )
 
     print(f"""
 =============================================================================
 🛡️ SPECTRE HOST SHIELD v2.0 | USB/BT TRUST + KEYSTROKE GUARD
 =============================================================================
-[*] Time: {time.strftime('%Y-%m-%d %H:%M:%S')} | Admin PnP Quarantine: {is_admin() and not args.no_pnp}
+[*] Time: {time.strftime('%Y-%m-%d %H:%M:%S')} | Admin PnP Quarantine: {is_admin() and not args.no_pnp} | Mouse Rule: {args.monitor_mice}
 [*] Trust Allowlist: {trust_store.store_path}
 [*] Defense Layers:
     1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)

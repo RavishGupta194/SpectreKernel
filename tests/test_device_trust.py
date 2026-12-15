@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -29,6 +30,7 @@ from device_trust import (
     HardwareTrustMonitor,
     TrustedDeviceStore,
     classify_transport,
+    enumerate_raw_devices,
     enumerate_raw_keyboards,
     extract_bt_identity,
     extract_usb_parent_id,
@@ -407,10 +409,79 @@ def test_whitebox_edge_cases_and_concurrency():
         )
 
 
+def test_mouse_monitor_rule():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store_path = os.path.join(tmpdir, "mouse_trust.json")
+        store = TrustedDeviceStore(store_path)
+
+        events = []
+        notified = threading.Event()
+
+        def on_untrusted(desc, status, pnp_disabled):
+            events.append((desc, status, pnp_disabled))
+            notified.set()
+
+        mon = HardwareTrustMonitor(
+            store=store,
+            on_untrusted_device=on_untrusted,
+            auto_pnp_disable=False,
+            monitor_mice=True,
+        )
+
+        internal_pad = DeviceDescriptor(
+            instance_id=r"HID\PIXA3835&COL01\5&18DBB55E&0&0000",
+            device_kind="MOUSE",
+            transport="INTERNAL",
+            friendly_name="HID-compliant touchpad",
+            h_device=701,
+        )
+        usb_mouse = DeviceDescriptor(
+            instance_id=r"HID\VID_17EF&PID_60FF&COL01\6&29D65F21&4&0000",
+            device_kind="MOUSE",
+            transport="USB",
+            vid="17EF",
+            pid="60FF",
+            friendly_name="2.4G Wireless Mouse Dongle",
+            h_device=702,
+        )
+
+        internal_status = store.evaluate_device(internal_pad)
+        usb_status = store.evaluate_device(usb_mouse)
+        mon._handle_untrusted_found(usb_mouse, usb_status)
+        notified.wait(timeout=2.0)
+
+        # Mouse alerts must NEVER lock the user's keyboard or touchpad handles
+        mon.apply_user_decision(usb_mouse, allow=False, persist=False)
+        dismissed_lockdown = mon.is_lockdown_active()
+
+        mon.apply_user_decision(usb_mouse, allow=True, persist=True)
+        enrolled_status = store.evaluate_device(usb_mouse)
+
+        raw_mouse_ok = True
+        if IS_WINDOWS:
+            mice = [d for d in enumerate_raw_devices(include_mice=True) if d.device_kind == "MOUSE"]
+            raw_mouse_ok = len(mice) >= 1
+
+        ok = (
+            internal_status == "ALLOW_INTERNAL"
+            and usb_status == "UNTRUSTED"
+            and len(events) == 1
+            and events[0][0].device_kind == "MOUSE"
+            and not dismissed_lockdown
+            and enrolled_status == "ALLOW_ENROLLED"
+            and raw_mouse_ok
+        )
+        return log_test(
+            "Mouse Monitor Rule (--monitor-mice) Non-Locking Alert",
+            ok,
+            f"internal={internal_status}, usb={usb_status}, events={len(events)}, lockdown={dismissed_lockdown}, enrolled={enrolled_status}",
+        )
+
+
 def test_blackbox_cli_and_background_modes():
     # CLI --list works cross-platform
     cli_res = subprocess.run(
-        [sys.executable, os.path.join(PROJECT_ROOT, "windows_agent", "device_trust.py"), "--list"],
+        [sys.executable, os.path.join(PROJECT_ROOT, "windows_agent", "device_trust.py"), "--list", "--monitor-mice"],
         capture_output=True,
         text=True,
         timeout=8,
@@ -436,7 +507,7 @@ def test_blackbox_cli_and_background_modes():
         text=True,
         timeout=8,
     )
-    ok = cli_ok and (help_res.returncode == 0) and (status_res.returncode == 0)
+    ok = cli_ok and (help_res.returncode == 0) and ("--monitor-mice" in help_res.stdout) and (status_res.returncode == 0)
     return log_test(
         "Black-Box CLI, Help & Service Status",
         ok,
@@ -455,8 +526,9 @@ def main():
     r5 = test_live_windows_raw_input_monitor()
     r6 = test_whitebox_edge_cases_and_concurrency()
     r7 = test_blackbox_cli_and_background_modes()
+    r8 = test_mouse_monitor_rule()
     print("========================================================================")
-    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7
+    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7 and r8
     print(" ✅ ALL HARDWARE TRUST TESTS PASSED" if all_ok else " ❌ HARDWARE TRUST TESTS FAILED")
     sys.exit(0 if all_ok else 1)
 

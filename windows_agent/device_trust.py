@@ -56,6 +56,7 @@ RIM_TYPEHID = 2
 
 RID_INPUT = 0x10000003
 RIDI_DEVICENAME = 0x20000007
+RIDI_DEVICEINFO = 0x2000000B
 
 RIDEV_INPUTSINK = 0x00000100
 RIDEV_DEVNOTIFY = 0x00002000
@@ -93,7 +94,7 @@ _BT_VID_PID_RE = re.compile(r"VID&([0-9A-Fa-f]{4,6}).*?PID&([0-9A-Fa-f]{4})")
 @dataclass
 class DeviceDescriptor:
     instance_id: str
-    device_kind: str  # "KEYBOARD" | "USB_NET"
+    device_kind: str  # "KEYBOARD" | "MOUSE" | "USB_NET"
     transport: str    # "INTERNAL" | "USB" | "BLUETOOTH" | "VIRTUAL" | "EXTERNAL_UNKNOWN"
     vid: Optional[str] = None
     pid: Optional[str] = None
@@ -407,6 +408,47 @@ if IS_WINDOWS:
             ("hIconSm", wintypes.HICON),
         ]
 
+    class RID_DEVICE_INFO_MOUSE(ctypes.Structure):
+        _fields_ = [
+            ("dwId", wintypes.DWORD),
+            ("dwNumberOfButtons", wintypes.DWORD),
+            ("dwSampleRate", wintypes.DWORD),
+            ("fHasHorizontalWheel", wintypes.BOOL),
+        ]
+
+    class RID_DEVICE_INFO_KEYBOARD(ctypes.Structure):
+        _fields_ = [
+            ("dwType", wintypes.DWORD),
+            ("dwSubType", wintypes.DWORD),
+            ("dwKeyboardMode", wintypes.DWORD),
+            ("dwNumberOfFunctionKeys", wintypes.DWORD),
+            ("dwNumberOfIndicators", wintypes.DWORD),
+            ("dwNumberOfKeysTotal", wintypes.DWORD),
+        ]
+
+    class RID_DEVICE_INFO_HID(ctypes.Structure):
+        _fields_ = [
+            ("dwVendorId", wintypes.DWORD),
+            ("dwProductId", wintypes.DWORD),
+            ("dwVersionNumber", wintypes.DWORD),
+            ("usUsagePage", wintypes.USHORT),
+            ("usUsage", wintypes.USHORT),
+        ]
+
+    class RID_DEVICE_INFO_UNION(ctypes.Union):
+        _fields_ = [
+            ("mouse", RID_DEVICE_INFO_MOUSE),
+            ("keyboard", RID_DEVICE_INFO_KEYBOARD),
+            ("hid", RID_DEVICE_INFO_HID),
+        ]
+
+    class RID_DEVICE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("dwType", wintypes.DWORD),
+            ("u", RID_DEVICE_INFO_UNION),
+        ]
+
 
 def is_admin() -> bool:
     if not IS_WINDOWS:
@@ -470,7 +512,22 @@ def get_raw_device_path(h_device: int) -> str:
     return buf.value
 
 
-def describe_raw_keyboard(h_device: int) -> Optional[DeviceDescriptor]:
+def get_raw_device_type(h_device: int) -> Optional[int]:
+    """Returns RIM_TYPEMOUSE (0), RIM_TYPEKEYBOARD (1), or RIM_TYPEHID (2)."""
+    if not IS_WINDOWS or not h_device:
+        return None
+    info = RID_DEVICE_INFO()
+    info.cbSize = ctypes.sizeof(RID_DEVICE_INFO)
+    sz = wintypes.UINT(ctypes.sizeof(RID_DEVICE_INFO))
+    rc = _user32.GetRawInputDeviceInfoW(
+        wintypes.HANDLE(h_device), RIDI_DEVICEINFO, ctypes.byref(info), ctypes.byref(sz)
+    )
+    if rc == 0xFFFFFFFF:
+        return None
+    return int(info.dwType)
+
+
+def describe_raw_device(h_device: int, device_kind: str = "KEYBOARD") -> Optional[DeviceDescriptor]:
     if not IS_WINDOWS or not h_device:
         return None
     raw_path = get_raw_device_path(h_device)
@@ -496,7 +553,7 @@ def describe_raw_keyboard(h_device: int) -> Optional[DeviceDescriptor]:
 
     return DeviceDescriptor(
         instance_id=instance_id,
-        device_kind="KEYBOARD",
+        device_kind=device_kind,
         transport=transport,
         vid=vid,
         pid=pid,
@@ -509,7 +566,11 @@ def describe_raw_keyboard(h_device: int) -> Optional[DeviceDescriptor]:
     )
 
 
-def enumerate_raw_keyboards() -> List[DeviceDescriptor]:
+def describe_raw_keyboard(h_device: int) -> Optional[DeviceDescriptor]:
+    return describe_raw_device(h_device, device_kind="KEYBOARD")
+
+
+def enumerate_raw_devices(include_mice: bool = False) -> List[DeviceDescriptor]:
     if not IS_WINDOWS:
         return []
     count = wintypes.UINT(0)
@@ -521,13 +582,22 @@ def enumerate_raw_keyboards() -> List[DeviceDescriptor]:
     if actual == 0xFFFFFFFF:
         return []
 
+    target_types = {RIM_TYPEKEYBOARD: "KEYBOARD"}
+    if include_mice:
+        target_types[RIM_TYPEMOUSE] = "MOUSE"
+
     devices: List[DeviceDescriptor] = []
     for item in arr[:actual]:
-        if item.dwType == RIM_TYPEKEYBOARD and item.hDevice:
-            desc = describe_raw_keyboard(int(item.hDevice))
+        kind = target_types.get(int(item.dwType))
+        if kind and item.hDevice:
+            desc = describe_raw_device(int(item.hDevice), device_kind=kind)
             if desc:
                 devices.append(desc)
     return devices
+
+
+def enumerate_raw_keyboards() -> List[DeviceDescriptor]:
+    return enumerate_raw_devices(include_mice=False)
 
 
 def enumerate_usb_network_adapters() -> List[DeviceDescriptor]:
@@ -612,12 +682,14 @@ class HardwareTrustMonitor:
         on_device_removed: Optional[Callable[[int, Optional[str]], None]] = None,
         on_wake_or_unlock: Optional[Callable[[str], None]] = None,
         auto_pnp_disable: bool = True,
+        monitor_mice: bool = False,
     ):
         self.store = store or TrustedDeviceStore()
         self.on_untrusted_device = on_untrusted_device
         self.on_device_removed = on_device_removed
         self.on_wake_or_unlock = on_wake_or_unlock
         self.auto_pnp_disable = auto_pnp_disable
+        self.monitor_mice = monitor_mice
 
         self._lock = threading.Lock()
         self.trusted_handles: Set[int] = set()
@@ -656,22 +728,24 @@ class HardwareTrustMonitor:
 
     def scan_initial_devices(self) -> List[Tuple[DeviceDescriptor, str]]:
         """
-        Audits all currently attached keyboards and USB network adapters without
-        blindly trusting external devices.
+        Audits all currently attached keyboards (plus mice when monitor_mice=True)
+        and USB network adapters without blindly trusting external devices.
         """
         findings: List[Tuple[DeviceDescriptor, str]] = []
 
-        for desc in enumerate_raw_keyboards():
+        for desc in enumerate_raw_devices(include_mice=self.monitor_mice):
             status = self._effective_status(desc)
             with self._lock:
                 if desc.h_device:
                     self.handle_map[desc.h_device] = desc
-                    if status in ("ALLOW_INTERNAL", "ALLOW_ENROLLED", "ALLOW_SESSION"):
-                        self.trusted_handles.add(desc.h_device)
-                        self.untrusted_handles.discard(desc.h_device)
-                    else:
-                        self.untrusted_handles.add(desc.h_device)
-                        self.trusted_handles.discard(desc.h_device)
+                    # Never add MOUSE handles to untrusted_handles so built-in input stays usable to click Allow/Block
+                    if desc.device_kind == "KEYBOARD":
+                        if status in ("ALLOW_INTERNAL", "ALLOW_ENROLLED", "ALLOW_SESSION"):
+                            self.trusted_handles.add(desc.h_device)
+                            self.untrusted_handles.discard(desc.h_device)
+                        else:
+                            self.untrusted_handles.add(desc.h_device)
+                            self.trusted_handles.discard(desc.h_device)
             findings.append((desc, status))
             if status in ("UNTRUSTED", "BLOCKED"):
                 self._handle_untrusted_found(desc, status)
@@ -697,7 +771,8 @@ class HardwareTrustMonitor:
 
         def _quarantine_and_notify():
             pnp_disabled = False
-            if self.auto_pnp_disable and desc.transport == "USB":
+            # Skip auto-PnP disable for external mice on arrival so pointer stays available for popup choice
+            if self.auto_pnp_disable and desc.transport == "USB" and desc.device_kind != "MOUSE":
                 with self._lock:
                     self._pnp_quarantined.add(desc.instance_id)
                 ok, _ = set_device_enabled(desc.instance_id, enabled=False)
@@ -723,30 +798,32 @@ class HardwareTrustMonitor:
                 self._session_allowed.add(desc.instance_id.upper())
                 if desc.bt_identity:
                     self._session_allowed.add(desc.bt_identity.upper())
-                if desc.h_device:
-                    self.trusted_handles.add(desc.h_device)
-                    self.untrusted_handles.discard(desc.h_device)
-                # Also allow any matching handle in handle_map (e.g. Bluetooth re-bind)
-                for hd, mapped in self.handle_map.items():
-                    if mapped.instance_id == desc.instance_id or (
-                        desc.bt_identity and mapped.bt_identity == desc.bt_identity
-                    ):
-                        self.trusted_handles.add(hd)
-                        self.untrusted_handles.discard(hd)
+                if desc.device_kind == "KEYBOARD":
+                    if desc.h_device:
+                        self.trusted_handles.add(desc.h_device)
+                        self.untrusted_handles.discard(desc.h_device)
+                    # Also allow any matching handle in handle_map (e.g. Bluetooth re-bind)
+                    for hd, mapped in self.handle_map.items():
+                        if mapped.instance_id == desc.instance_id or (
+                            desc.bt_identity and mapped.bt_identity == desc.bt_identity
+                        ):
+                            self.trusted_handles.add(hd)
+                            self.untrusted_handles.discard(hd)
             else:
                 self._session_allowed.discard(desc.instance_id.upper())
                 if desc.bt_identity:
                     self._session_allowed.discard(desc.bt_identity.upper())
-                if desc.h_device:
+                if desc.device_kind == "KEYBOARD" and desc.h_device:
                     self.untrusted_handles.add(desc.h_device)
                     self.trusted_handles.discard(desc.h_device)
 
         if allow:
             ok, msg = set_device_enabled(desc.instance_id, enabled=True)
             return True, msg or "Allowed"
-        else:
+        if persist or (self.auto_pnp_disable and desc.device_kind != "MOUSE"):
             ok, msg = set_device_enabled(desc.instance_id, enabled=False)
             return ok, msg or "Blocked in software lockdown"
+        return True, "Alert dismissed for session"
 
     def is_instance_present_or_quarantined(self, desc: DeviceDescriptor) -> bool:
         with self._lock:
@@ -777,24 +854,41 @@ class HardwareTrustMonitor:
                     self._handle_untrusted_found(net_desc, status)
 
     def _process_raw_arrival(self, h_device: int) -> None:
-        # Fail-closed immediately before PnP/cfgmgr32 lookups so 0 keys slip through
-        was_trusted = self.is_handle_trusted(h_device)
-        if not was_trusted:
-            with self._lock:
-                self.untrusted_handles.add(h_device)
+        dev_type = get_raw_device_type(h_device)
+        if dev_type == RIM_TYPEKEYBOARD:
+            # Fail-closed immediately before PnP/cfgmgr32 lookups so 0 keys slip through
+            if not self.is_handle_trusted(h_device):
+                with self._lock:
+                    self.untrusted_handles.add(h_device)
+            device_kind = "KEYBOARD"
+        elif dev_type == RIM_TYPEMOUSE and self.monitor_mice:
+            device_kind = "MOUSE"
+        else:
+            # Fallback if RIDI_DEVICEINFO is unavailable in mocks or unsupported stubs
+            if dev_type is not None:
+                return
+            device_kind = "KEYBOARD"
+            if not self.is_handle_trusted(h_device):
+                with self._lock:
+                    self.untrusted_handles.add(h_device)
 
-        desc = describe_raw_keyboard(h_device)
+        desc = (
+            describe_raw_keyboard(h_device)
+            if device_kind == "KEYBOARD"
+            else describe_raw_device(h_device, device_kind=device_kind)
+        )
         if not desc:
             return
         status = self._effective_status(desc)
         with self._lock:
             self.handle_map[h_device] = desc
-            if status in ("ALLOW_INTERNAL", "ALLOW_ENROLLED", "ALLOW_SESSION"):
-                self.trusted_handles.add(h_device)
-                self.untrusted_handles.discard(h_device)
-            else:
-                self.untrusted_handles.add(h_device)
-                self.trusted_handles.discard(h_device)
+            if device_kind == "KEYBOARD":
+                if status in ("ALLOW_INTERNAL", "ALLOW_ENROLLED", "ALLOW_SESSION"):
+                    self.trusted_handles.add(h_device)
+                    self.untrusted_handles.discard(h_device)
+                else:
+                    self.untrusted_handles.add(h_device)
+                    self.trusted_handles.discard(h_device)
 
         if status in ("UNTRUSTED", "BLOCKED"):
             self._handle_untrusted_found(desc, status)
@@ -821,15 +915,21 @@ class HardwareTrustMonitor:
         rc = _user32.GetRawInputData(
             wintypes.HANDLE(lparam), RID_INPUT, ctypes.byref(header), ctypes.byref(sz), ctypes.sizeof(RAWINPUTHEADER)
         )
-        if rc == 0xFFFFFFFF or header.dwType != RIM_TYPEKEYBOARD:
+        if rc == 0xFFFFFFFF:
             return
         h_dev = int(header.hDevice) if header.hDevice else 0
         if h_dev == 0:
             # Software-injected input (SendInput/keybd_event) has hDevice == NULL
             return
-        if not self.is_handle_trusted(h_dev):
+        if header.dwType == RIM_TYPEKEYBOARD:
+            if not self.is_handle_trusted(h_dev):
+                with self._lock:
+                    already_known = h_dev in self.untrusted_handles
+                if not already_known:
+                    self._process_raw_arrival(h_dev)
+        elif header.dwType == RIM_TYPEMOUSE and self.monitor_mice:
             with self._lock:
-                already_known = h_dev in self.untrusted_handles
+                already_known = h_dev in self.handle_map
             if not already_known:
                 self._process_raw_arrival(h_dev)
 
@@ -897,8 +997,11 @@ class HardwareTrustMonitor:
         )
         self._hwnd = hwnd
         if hwnd:
-            rid = RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd)
-            _user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE))
+            rids = [RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd)]
+            if self.monitor_mice:
+                rids.append(RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd))
+            arr = (RAWINPUTDEVICE * len(rids))(*rids)
+            _user32.RegisterRawInputDevices(arr, len(rids), ctypes.sizeof(RAWINPUTDEVICE))
             _wtsapi32.WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
         self._ready_event.set()
 
@@ -921,11 +1024,12 @@ def _cli_main() -> None:
     parser = argparse.ArgumentParser(description="SpectreKernel v2.0 Hardware Device Trust Utility")
     parser.add_argument("--list", action="store_true", help="List keyboards and USB network adapters with trust status")
     parser.add_argument("--enroll", action="store_true", help="Interactively enroll or block external devices")
+    parser.add_argument("--monitor-mice", action="store_true", help="Include mouse / touchpad HID devices")
     parser.add_argument("--store", default=None, help="Path to trusted_devices.json")
     args = parser.parse_args()
 
     store = TrustedDeviceStore(args.store)
-    devices = enumerate_raw_keyboards() + enumerate_usb_network_adapters()
+    devices = enumerate_raw_devices(include_mice=args.monitor_mice) + enumerate_usb_network_adapters()
 
     if args.list or not args.enroll:
         print(f"SpectreKernel Device Trust Store: {store.store_path}")
