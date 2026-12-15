@@ -684,6 +684,14 @@ def is_device_pnp_disabled(instance_id: str) -> bool:
     return bool(status.value & DN_HAS_PROBLEM) and int(problem.value) == CM_PROB_DISABLED
 
 
+def is_device_present_in_pnp(instance_id: str) -> bool:
+    """Returns True if PnP currently sees the device physically attached (including PnP-disabled devnodes)."""
+    if not IS_WINDOWS or not instance_id:
+        return False
+    devinst = wintypes.DWORD(0)
+    return _cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(devinst), ctypes.c_wchar_p(instance_id), 0) == 0
+
+
 def set_device_enabled(instance_id: str, enabled: bool, prompt_uac: bool = False) -> Tuple[bool, str]:
     """
     Disables or re-enables a specific HID leaf or network adapter via pnputil.
@@ -776,6 +784,8 @@ class HardwareTrustMonitor:
         self.untrusted_handles: Set[int] = set()
         self.handle_map: Dict[int, DeviceDescriptor] = {}
         self.known_net_ids: Set[str] = set()
+        self.known_pnp_present_blocked: Set[str] = set()
+        self._pnp_tracked_descriptors: Dict[str, DeviceDescriptor] = {}
         self._prompted_instances: Set[str] = set()
         self._session_allowed: Set[str] = set()
         self._pnp_quarantined: Set[str] = set()
@@ -805,6 +815,17 @@ class HardwareTrustMonitor:
                 ):
                     return "ALLOW_SESSION"
         return status
+
+    def _has_internal_pointer(self) -> bool:
+        with self._lock:
+            if any(m.device_kind == "MOUSE" and m.transport == "INTERNAL" for m in self.handle_map.values()):
+                return True
+        if IS_WINDOWS:
+            return any(
+                d.device_kind == "MOUSE" and d.transport == "INTERNAL"
+                for d in enumerate_raw_devices(include_mice=True)
+            )
+        return False
 
     def scan_initial_devices(self) -> List[Tuple[DeviceDescriptor, str]]:
         """
@@ -837,12 +858,16 @@ class HardwareTrustMonitor:
             if status in ("UNTRUSTED", "BLOCKED"):
                 self._handle_untrusted_found(net_desc, status)
 
+        self._check_pnp_disabled_replugs()
         return findings
 
-    def _handle_untrusted_found(self, desc: DeviceDescriptor, status: str) -> None:
+    def _handle_untrusted_found(self, desc: DeviceDescriptor, status: str, pre_disabled: bool = False) -> None:
         should_notify = False
+        inst_key = desc.instance_id.upper()
         with self._lock:
-            if desc.instance_id not in self._prompted_instances:
+            if desc.device_kind != "USB_NET":
+                self._pnp_tracked_descriptors[inst_key] = desc
+            if desc.instance_id not in self._prompted_instances and inst_key not in self._prompted_instances:
                 self._prompted_instances.add(desc.instance_id)
                 should_notify = True
 
@@ -850,17 +875,24 @@ class HardwareTrustMonitor:
             return
 
         def _quarantine_and_notify():
-            pnp_disabled = False
-            # Allow arrival auto-PnP disable for keyboards/NICs or previously BLOCKED mice when elevated
-            should_auto_pnp = self.auto_pnp_disable and desc.transport == "USB" and (
-                desc.device_kind != "MOUSE" or status == "BLOCKED"
+            pnp_disabled = pre_disabled
+            # When running elevated as Admin, disable untrusted USB keyboards/NICs AND external USB mice on arrival
+            # (so long as an INTERNAL touchpad keeps pointer control available, or the device is already BLOCKED).
+            should_auto_pnp = (
+                not pre_disabled
+                and self.auto_pnp_disable
+                and desc.transport == "USB"
+                and (desc.device_kind != "MOUSE" or status == "BLOCKED" or (is_admin() and self._has_internal_pointer()))
             )
             if should_auto_pnp:
                 with self._lock:
                     self._pnp_quarantined.add(desc.instance_id)
                 ok, _ = set_device_enabled(desc.instance_id, enabled=False)
                 pnp_disabled = ok
-                if not ok:
+                if ok:
+                    with self._lock:
+                        self.known_pnp_present_blocked.add(inst_key)
+                else:
                     with self._lock:
                         self._pnp_quarantined.discard(desc.instance_id)
             if self.on_untrusted_device:
@@ -881,11 +913,14 @@ class HardwareTrustMonitor:
         if persist:
             self.store.set_decision(desc, decision)
 
+        inst_key = desc.instance_id.upper()
         with self._lock:
-            was_quarantined = desc.instance_id in self._pnp_quarantined
+            was_quarantined = desc.instance_id in self._pnp_quarantined or inst_key in self.known_pnp_present_blocked
             self._pnp_quarantined.discard(desc.instance_id)
             if allow:
-                self._session_allowed.add(desc.instance_id.upper())
+                self.known_pnp_present_blocked.discard(inst_key)
+                self._pnp_tracked_descriptors.pop(inst_key, None)
+                self._session_allowed.add(inst_key)
                 if desc.bt_identity:
                     self._session_allowed.add(desc.bt_identity.upper())
                 if desc.device_kind == "KEYBOARD":
@@ -900,7 +935,7 @@ class HardwareTrustMonitor:
                             self.trusted_handles.add(hd)
                             self.untrusted_handles.discard(hd)
             else:
-                self._session_allowed.discard(desc.instance_id.upper())
+                self._session_allowed.discard(inst_key)
                 if desc.bt_identity:
                     self._session_allowed.discard(desc.bt_identity.upper())
                 if desc.device_kind == "KEYBOARD" and desc.h_device:
@@ -919,25 +954,106 @@ class HardwareTrustMonitor:
             return True, "Allowed"
 
         if persist or (self.auto_pnp_disable and desc.device_kind != "MOUSE"):
-            # Guard against GIDC_REMOVAL auto-closing the UI thread while pnputil runs
+            # Guard against GIDC_REMOVAL/DBT_DEVNODES_CHANGED closing the prompt or double-alerting while still plugged in
             with self._lock:
                 self._pnp_quarantined.add(desc.instance_id)
+                self.known_pnp_present_blocked.add(inst_key)
+                self._pnp_tracked_descriptors[inst_key] = desc
             ok, msg = set_device_enabled(desc.instance_id, enabled=False, prompt_uac=prompt_uac)
             if not ok:
                 with self._lock:
                     self._pnp_quarantined.discard(desc.instance_id)
+                    if not is_device_pnp_disabled(desc.instance_id):
+                        self.known_pnp_present_blocked.discard(inst_key)
                 if desc.device_kind == "KEYBOARD":
                     return False, f"Blocked in software lockdown ({msg})"
             return ok, msg or "Blocked"
+        if was_quarantined or is_device_pnp_disabled(desc.instance_id):
+            with self._lock:
+                self.known_pnp_present_blocked.add(inst_key)
+                self._pnp_tracked_descriptors[inst_key] = desc
         return True, "Alert dismissed for session"
 
     def is_instance_present_or_quarantined(self, desc: DeviceDescriptor) -> bool:
+        inst_key = desc.instance_id.upper()
         with self._lock:
-            if desc.instance_id in self._pnp_quarantined:
+            if desc.instance_id in self._pnp_quarantined or inst_key in self.known_pnp_present_blocked:
                 return True
             if desc.device_kind == "USB_NET":
                 return desc.instance_id in self.known_net_ids
             return any(m.instance_id == desc.instance_id for m in self.handle_map.values())
+
+    def _check_pnp_disabled_replugs(self) -> None:
+        """
+        Windows does not fire Raw Input GIDC_ARRIVAL when a previously PnP-disabled USB
+        dongle is unplugged and re-inserted into the same port. Polling cfgmgr32 devnode
+        presence on WM_DEVICECHANGE lets SpectreKernel detect unplug/replug and prompt
+        every time while keeping the hardware disabled until allowed.
+        """
+        if not IS_WINDOWS:
+            return
+
+        candidates: Dict[str, DeviceDescriptor] = {}
+        with self._lock:
+            for key, rec in self.store.devices.items():
+                if rec.get("decision") != "BLOCK":
+                    continue
+                kind = rec.get("device_kind", "KEYBOARD")
+                if kind == "USB_NET" or (kind == "MOUSE" and not self.monitor_mice):
+                    continue
+                inst = str(rec.get("instance_id") or key).upper()
+                candidates[inst] = DeviceDescriptor(
+                    instance_id=inst,
+                    device_kind=kind,
+                    transport=str(rec.get("transport") or "USB"),
+                    vid=rec.get("vid"),
+                    pid=rec.get("pid"),
+                    friendly_name=str(rec.get("friendly_name") or inst),
+                    usb_parent_id=rec.get("usb_parent_id"),
+                    bt_identity=rec.get("bt_identity"),
+                )
+            for inst, tracked in self._pnp_tracked_descriptors.items():
+                candidates.setdefault(inst.upper(), tracked)
+
+        removed_to_notify: List[DeviceDescriptor] = []
+        arrived_to_notify: List[Tuple[DeviceDescriptor, str, bool]] = []
+
+        for inst_key, desc in candidates.items():
+            with self._lock:
+                active_live = any(m.instance_id.upper() == inst_key for m in self.handle_map.values())
+            if active_live and not is_device_pnp_disabled(inst_key):
+                continue
+
+            present = is_device_present_in_pnp(inst_key)
+            if not present:
+                was_tracked_present = False
+                with self._lock:
+                    if inst_key in self.known_pnp_present_blocked or desc.instance_id in self._prompted_instances:
+                        was_tracked_present = True
+                    self.known_pnp_present_blocked.discard(inst_key)
+                    self._prompted_instances.discard(desc.instance_id)
+                    self._prompted_instances.discard(inst_key)
+                    self._pnp_quarantined.discard(desc.instance_id)
+                    self._pnp_quarantined.discard(inst_key)
+                if was_tracked_present:
+                    removed_to_notify.append(desc)
+                continue
+
+            with self._lock:
+                already_known = inst_key in self.known_pnp_present_blocked
+            if not already_known and is_device_pnp_disabled(inst_key):
+                with self._lock:
+                    self.known_pnp_present_blocked.add(inst_key)
+                status = self._effective_status(desc)
+                if status in ("BLOCKED", "UNTRUSTED"):
+                    arrived_to_notify.append((desc, status, True))
+
+        for desc in removed_to_notify:
+            if self.on_device_removed:
+                self.on_device_removed(0, desc.instance_id)
+
+        for desc, status, pre_dis in arrived_to_notify:
+            self._handle_untrusted_found(desc, status, pre_disabled=pre_dis)
 
     def _check_new_usb_network_adapters(self) -> None:
         current_adapters = enumerate_usb_network_adapters()
@@ -1052,6 +1168,7 @@ class HardwareTrustMonitor:
             return 0
         if msg == WM_DEVICECHANGE and wparam in (DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED):
             self._check_new_usb_network_adapters()
+            self._check_pnp_disabled_replugs()
         elif msg == WM_POWERBROADCAST and wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
             threading.Thread(target=self._handle_resume_or_unlock, args=("POWER_RESUME",), daemon=True).start()
             return 1

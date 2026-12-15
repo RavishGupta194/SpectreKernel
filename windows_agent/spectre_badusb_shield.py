@@ -595,7 +595,20 @@ def _get_pythonw_path() -> str:
     return candidate if os.path.exists(candidate) else sys.executable
 
 
-def _build_task_xml(pythonw_path: str, script_path: str, work_dir: str, user_id: str) -> str:
+def _build_task_xml(
+    pythonw_path: str,
+    script_path: str,
+    work_dir: str,
+    user_id: str,
+    monitor_mice: bool = False,
+    store_path: str = None,
+) -> str:
+    arg_parts = [f'"{xml_escape(script_path)}"', "--background"]
+    if monitor_mice:
+        arg_parts.append("--monitor-mice")
+    if store_path:
+        arg_parts.append(f'--store "{xml_escape(os.path.abspath(store_path))}"')
+    task_args = " ".join(arg_parts)
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -640,7 +653,7 @@ def _build_task_xml(pythonw_path: str, script_path: str, work_dir: str, user_id:
   <Actions Context="Author">
     <Exec>
       <Command>{xml_escape(pythonw_path)}</Command>
-      <Arguments>"{xml_escape(script_path)}" --background</Arguments>
+      <Arguments>{task_args}</Arguments>
       <WorkingDirectory>{xml_escape(work_dir)}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -674,11 +687,18 @@ def _stop_running_shields() -> int:
     return stopped
 
 
-def install_background_service(start_now: bool = True) -> int:
+def install_background_service(start_now: bool = True, monitor_mice: bool = False, store_path: str = None) -> int:
     if not is_admin():
         print("[*] Requesting one-time Administrator approval to register silent startup protection...")
-        if _elevate_self(["--install-service"] + ([] if start_now else ["--no-start"])):
-            print("[+] UAC prompt launched. Once approved, SpectreKernel runs silently on every login with zero terminal window.")
+        elev_args = ["--install-service"]
+        if not start_now:
+            elev_args.append("--no-start")
+        if monitor_mice:
+            elev_args.append("--monitor-mice")
+        if store_path:
+            elev_args.extend(["--store", os.path.abspath(store_path)])
+        if _elevate_self(elev_args):
+            print("[+] UAC prompt launched. Once approved, SpectreKernel runs silently as Admin with zero UAC popups.")
             return 0
         print("[-] Elevation cancelled or failed.")
         return 1
@@ -690,7 +710,14 @@ def install_background_service(start_now: bool = True) -> int:
     user = os.environ.get("USERNAME", "")
     user_id = f"{domain}\\{user}" if domain else user
 
-    xml_text = _build_task_xml(pythonw_path, script_path, work_dir, user_id)
+    xml_text = _build_task_xml(
+        pythonw_path,
+        script_path,
+        work_dir,
+        user_id,
+        monitor_mice=monitor_mice,
+        store_path=store_path,
+    )
     with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-16", delete=False) as tf:
         tf.write(xml_text)
         xml_path = tf.name
@@ -827,7 +854,13 @@ def main():
     if args.status:
         sys.exit(print_service_status())
     if args.install_service:
-        sys.exit(install_background_service(start_now=(not args.no_start)))
+        sys.exit(
+            install_background_service(
+                start_now=(not args.no_start),
+                monitor_mice=args.monitor_mice,
+                store_path=args.store,
+            )
+        )
     if args.uninstall_service:
         sys.exit(uninstall_background_service())
 

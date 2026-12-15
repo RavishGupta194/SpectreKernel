@@ -488,6 +488,123 @@ def test_mouse_monitor_rule():
         )
 
 
+def test_pnp_replug_popups_and_admin_mouse_lock():
+    import device_trust as dt_mod
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store_path = os.path.join(tmpdir, "replug_trust.json")
+        store = TrustedDeviceStore(store_path)
+        events = []
+        removed = []
+
+        mon = HardwareTrustMonitor(
+            store=store,
+            on_untrusted_device=lambda d, st, dis: events.append((d.instance_id, st, dis)),
+            on_device_removed=lambda hd, inst: removed.append(inst),
+            auto_pnp_disable=True,
+            monitor_mice=True,
+        )
+
+        pad = DeviceDescriptor(
+            instance_id=r"HID\PIXA3835&COL01\5&18DBB55E&0&0000",
+            device_kind="MOUSE",
+            transport="INTERNAL",
+            h_device=10,
+        )
+        mon.handle_map[10] = pad
+
+        dongle = DeviceDescriptor(
+            instance_id=r"HID\VID_17EF&PID_60FF&COL01\6&29D65F21&4&0000",
+            device_kind="MOUSE",
+            transport="USB",
+            vid="17EF",
+            pid="60FF",
+            friendly_name="2.4G Wireless Mouse",
+            h_device=20,
+        )
+
+        # Simulate Admin mode: arrival of external mouse disables it IMMEDIATELY before user clicks popup
+        state = {"present": True, "disabled": False, "disable_calls": []}
+        orig_admin = dt_mod.is_admin
+        orig_set = dt_mod.set_device_enabled
+        orig_pres = dt_mod.is_device_present_in_pnp
+        orig_dis = dt_mod.is_device_pnp_disabled
+
+        dt_mod.is_admin = lambda: True
+
+        def fake_set(inst_id, enabled, prompt_uac=False):
+            state["disable_calls"].append((inst_id, enabled))
+            state["disabled"] = not enabled
+            return True, "mocked"
+
+        dt_mod.set_device_enabled = fake_set
+        dt_mod.is_device_present_in_pnp = lambda inst: state["present"]
+        dt_mod.is_device_pnp_disabled = lambda inst: state["disabled"]
+
+        try:
+            # 1. Insert while Admin -> immediately PnP disabled + 1st popup
+            mon._handle_untrusted_found(dongle, "UNTRUSTED")
+            deadline = __import__("time").time() + 2.0
+            while len(events) < 1 and __import__("time").time() < deadline:
+                __import__("time").sleep(0.02)
+
+            arrival_locked = (
+                len(events) == 1
+                and events[0][2] is True
+                and (dongle.instance_id, False) in state["disable_calls"]
+            )
+
+            # 2. User clicks Block -> persists BLOCK
+            mon.apply_user_decision(dongle, allow=False, persist=True, prompt_uac=False)
+
+            replug_ok = True
+            if IS_WINDOWS:
+                # 3. Unplug physically -> _check_pnp_disabled_replugs fires removed & clears prompted
+                state["present"] = False
+                mon._check_pnp_disabled_replugs()
+
+                # 4. Re-insert into same port while STILL disabled -> must trigger popup again!
+                state["present"] = True
+                mon._check_pnp_disabled_replugs()
+                deadline = __import__("time").time() + 2.0
+                while len(events) < 2 and __import__("time").time() < deadline:
+                    __import__("time").sleep(0.02)
+
+                replug_ok = (
+                    dongle.instance_id in removed
+                    and len(events) == 2
+                    and events[1] == (dongle.instance_id, "BLOCKED", True)
+                )
+
+            # 5. Service XML forwards --monitor-mice & --store cleanly (Windows module uses winsound/windll)
+            xml_ok = True
+            if IS_WINDOWS:
+                sys.path.insert(0, os.path.join(PROJECT_ROOT, "windows_agent"))
+                from spectre_badusb_shield import _build_task_xml
+
+                xml_mouse = _build_task_xml(
+                    r"C:\Python313\pythonw.exe",
+                    r"C:\Spectre\windows_agent\spectre_badusb_shield.py",
+                    r"C:\Spectre",
+                    r"DOMAIN\User",
+                    monitor_mice=True,
+                    store_path=store_path,
+                )
+                xml_ok = "--background --monitor-mice" in xml_mouse and "--store" in xml_mouse
+        finally:
+            dt_mod.is_admin = orig_admin
+            dt_mod.set_device_enabled = orig_set
+            dt_mod.is_device_present_in_pnp = orig_pres
+            dt_mod.is_device_pnp_disabled = orig_dis
+
+        ok = arrival_locked and replug_ok and xml_ok
+        return log_test(
+            "Admin Arrival Mouse Lock, Blocked Replug Popups & Task XML",
+            ok,
+            f"arrival_locked={arrival_locked}, replug_ok={replug_ok}, events={len(events)}, xml_ok={xml_ok}",
+        )
+
+
 def test_blackbox_cli_and_background_modes():
     # CLI --list works cross-platform
     cli_res = subprocess.run(
@@ -537,8 +654,9 @@ def main():
     r6 = test_whitebox_edge_cases_and_concurrency()
     r7 = test_blackbox_cli_and_background_modes()
     r8 = test_mouse_monitor_rule()
+    r9 = test_pnp_replug_popups_and_admin_mouse_lock()
     print("========================================================================")
-    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7 and r8
+    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7 and r8 and r9
     print(" ✅ ALL HARDWARE TRUST TESTS PASSED" if all_ok else " ❌ HARDWARE TRUST TESTS FAILED")
     sys.exit(0 if all_ok else 1)
 
