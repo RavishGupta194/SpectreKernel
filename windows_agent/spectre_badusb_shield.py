@@ -680,9 +680,11 @@ def _stop_running_shields() -> int:
         cmd = " ".join(proc.info.get("cmdline") or []).lower()
         if "spectre_badusb_shield.py" in cmd and "--install-service" not in cmd and "--uninstall-service" not in cmd and "--status" not in cmd:
             try:
-                psutil.Process(pid).terminate()
+                p = psutil.Process(pid)
+                p.terminate()
+                p.wait(timeout=2)
                 stopped += 1
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
                 pass
     return stopped
 
