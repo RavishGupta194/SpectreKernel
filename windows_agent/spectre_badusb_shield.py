@@ -725,6 +725,10 @@ def install_background_service(start_now: bool = True, monitor_mice: bool = Fals
         xml_path = tf.name
 
     try:
+        # Stop any previously running scheduled task instance so IgnoreNew never blocks restart
+        subprocess.run(["schtasks", "/End", "/TN", TASK_NAME], capture_output=True, text=True, timeout=6)
+        _stop_running_shields()
+
         res = subprocess.run(
             ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"],
             capture_output=True,
@@ -738,7 +742,7 @@ def install_background_service(start_now: bool = True, monitor_mice: bool = Fals
 
         if start_now:
             _stop_running_shields()
-            time.sleep(0.4)
+            time.sleep(0.6)
             run_res = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME], capture_output=True, text=True, timeout=10)
             if run_res.returncode == 0:
                 print(f"[+] SpectreKernel BadUSB Shield is now RUNNING silently in the background.")
@@ -761,6 +765,7 @@ def uninstall_background_service() -> int:
         print("[-] Elevation cancelled or failed.")
         return 1
 
+    subprocess.run(["schtasks", "/End", "/TN", TASK_NAME], capture_output=True, text=True, timeout=6)
     stopped = _stop_running_shields()
     res = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True, text=True, timeout=10)
     if res.returncode == 0:
