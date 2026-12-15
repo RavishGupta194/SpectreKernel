@@ -44,6 +44,7 @@ except ImportError:
     tk = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from command_guard import CommandVerdict, PreEnterCommandGuard
 from device_trust import (
     DeviceDescriptor,
     HardwareTrustMonitor,
@@ -165,9 +166,11 @@ suppress_until = 0.0
 last_alert_time = 0.0
 total_attacks_blocked = 0
 remediation_queue = queue.Queue(maxsize=64)
+command_alert_queue = queue.Queue(maxsize=32)
 approval_queue = queue.Queue(maxsize=32)
 trust_store = None
 trust_monitor = None
+command_guard = None
 gui_prompts_enabled = True
 _prompt_lock = threading.Lock()
 _active_prompt = {"root": None, "instance_id": None}
@@ -266,6 +269,10 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
         elif wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
             now = time.time()
 
+            if pressed_vks and len(key_history) > 0 and (now - key_history[-1]) > 2.0:
+                # Clear stale key-down states missed across UAC/LockScreen focus transitions
+                pressed_vks.clear()
+
             # Ignore OS key auto-repeat while a physical key is held down
             is_autorepeat = vk in pressed_vks
             pressed_vks.add(vk)
@@ -276,9 +283,23 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
 
             if now < suppress_until:
                 return 1
-            elif pressed_vks and len(key_history) > 0 and (now - key_history[-1]) > 2.0:
-                # Clear stale key-down states missed across UAC/LockScreen focus transitions
-                pressed_vks.clear()
+
+            # Layer 2: Pre-ENTER Terminal & Run Command Guard (<1ms evaluation)
+            if command_guard is not None:
+                verdict = command_guard.handle_key_down(
+                    vk,
+                    pressed_vks,
+                    now=time.monotonic(),
+                    is_autorepeat=is_autorepeat,
+                )
+                if verdict is not None and verdict.action == "BLOCK":
+                    total_attacks_blocked += 1
+                    burst_count = 0
+                    try:
+                        command_alert_queue.put_nowait(verdict)
+                    except queue.Full:
+                        pass
+                    return 1
 
             if not is_autorepeat:
                 if len(key_history) > 0:
@@ -792,13 +813,133 @@ def print_service_status() -> int:
     return 0
 
 
+def _show_command_guard_dialog(verdict: CommandVerdict):
+    """Displays a non-blocking alert when a malicious command is stopped Pre-ENTER."""
+    if tk is None:
+        return
+
+    root = tk.Tk()
+    root.title("SpectreKernel - Command Blocked Pre-ENTER")
+    root.attributes("-topmost", True)
+    root.configure(bg="#0f172a")
+    root.resizable(False, False)
+
+    preview = verdict.raw_command[:260] + ("..." if len(verdict.raw_command) > 260 else "")
+    lines = [
+        f"Window / Context : {verdict.target_window or 'Terminal'}",
+        f"Confidence       : {verdict.probability * 100:.1f}% ({verdict.latency_ms:.2f}ms)",
+        f"Reason(s)        : {'; '.join(verdict.reasons[:3]) or 'Suspicious script pattern'}",
+        f"Blocked Command  : {preview}",
+    ]
+    if verdict.decoded_payloads:
+        dec_prev = verdict.decoded_payloads[0][:180]
+        lines.append(f"Decoded Base64   : {dec_prev}")
+
+    tk.Label(
+        root,
+        text="MALICIOUS TERMINAL COMMAND BLOCKED BEFORE EXECUTION",
+        font=("Segoe UI", 10, "bold"),
+        fg="#f87171",
+        bg="#0f172a",
+        padx=16,
+        pady=10,
+    ).pack(anchor="w")
+
+    tk.Label(
+        root,
+        text="\n".join(lines),
+        justify="left",
+        font=("Consolas", 9),
+        fg="#e2e8f0",
+        bg="#1e293b",
+        padx=14,
+        pady=10,
+        wraplength=560,
+    ).pack(fill="x", padx=16, pady=4)
+
+    btn_frame = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
+    btn_frame.pack(fill="x")
+
+    tk.Button(
+        btn_frame,
+        text="Keep Blocked & Dismiss",
+        command=root.destroy,
+        bg="#dc2626",
+        fg="white",
+        font=("Segoe UI", 9, "bold"),
+        padx=12,
+        pady=6,
+    ).pack(side="left", padx=4)
+
+    def _allow_once():
+        if command_guard is not None:
+            command_guard.allow_once(verdict.raw_command)
+        root.destroy()
+
+    tk.Button(
+        btn_frame,
+        text="Allow Once (Next ENTER)",
+        command=_allow_once,
+        bg="#d97706",
+        fg="white",
+        font=("Segoe UI", 9, "bold"),
+        padx=12,
+        pady=6,
+    ).pack(side="right", padx=4)
+
+    root.mainloop()
+
+
+def _command_alert_worker():
+    """Handles logging, Run-dialog suppression, and dashboard telemetry off the hook thread."""
+    while True:
+        verdict = command_alert_queue.get()
+        try:
+            ts = time.strftime("%H:%M:%S")
+            print(f"\n[!] 🚨 [{ts}] PRE-ENTER COMMAND BLOCKED ({verdict.target_window})!", flush=True)
+            print(f"    ├─ Command   : {verdict.raw_command[:180]}", flush=True)
+            if verdict.decoded_payloads:
+                print(f"    ├─ Decoded   : {verdict.decoded_payloads[0][:160]}", flush=True)
+            print(f"    ├─ ML Prob   : {verdict.probability * 100:.1f}% ({verdict.latency_ms:.2f}ms)", flush=True)
+            print(f"    └─ Reason(s) : {'; '.join(verdict.reasons)}", flush=True)
+
+            if verdict.target_window == "Windows Run (#32770)":
+                neutralize_windows_run_dialog()
+            try:
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+            except Exception:
+                pass
+            send_alert_to_dashboard(
+                attack_desc=f"Pre-ENTER blocked ({verdict.probability * 100:.0f}%): {verdict.raw_command[:140]}",
+                speed_wpm=0,
+                name="Pre-ENTER Malicious Command Blocked",
+                rule_id="RULE_003_PRE_ENTER_COMMAND_GUARD",
+                target=verdict.target_window or "Terminal",
+                action="ENTER SWALLOWED (NOT EXECUTED)",
+            )
+            if gui_prompts_enabled:
+                try:
+                    approval_queue.put_nowait(("COMMAND", verdict))
+                except queue.Full:
+                    pass
+        except Exception:
+            pass
+        finally:
+            command_alert_queue.task_done()
+
+
 def _approval_prompt_worker():
     while True:
-        desc, status, pnp_disabled = approval_queue.get()
+        kind, payload = approval_queue.get()
         try:
-            still_relevant = True if trust_monitor is None else trust_monitor.is_instance_present_or_quarantined(desc)
-            if gui_prompts_enabled and tk is not None and still_relevant:
-                _show_mouse_approval_dialog(desc, status, pnp_disabled)
+            if kind == "COMMAND":
+                if gui_prompts_enabled and tk is not None:
+                    _show_command_guard_dialog(payload)
+            else:
+                desc, status, pnp_disabled = payload
+                still_relevant = True if trust_monitor is None else trust_monitor.is_instance_present_or_quarantined(desc)
+                if gui_prompts_enabled and tk is not None and still_relevant:
+                    _show_mouse_approval_dialog(desc, status, pnp_disabled)
         except Exception:
             pass
         finally:
@@ -835,7 +976,7 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
 
     if gui_prompts_enabled:
         try:
-            approval_queue.put_nowait((desc, status, pnp_disabled))
+            approval_queue.put_nowait(("DEVICE", (desc, status, pnp_disabled)))
         except queue.Full:
             pass
 
@@ -844,7 +985,7 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
 def main():
-    global trust_store, trust_monitor, gui_prompts_enabled, _main_hook_tid
+    global trust_store, trust_monitor, command_guard, gui_prompts_enabled, _main_hook_tid
 
     parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
     parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
@@ -882,6 +1023,7 @@ def main():
         sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
+    command_guard = PreEnterCommandGuard()
     trust_store = TrustedDeviceStore(args.store or get_default_trust_file())
     trust_monitor = HardwareTrustMonitor(
         store=trust_store,
@@ -894,20 +1036,23 @@ def main():
 
     print(f"""
 =============================================================================
-🛡️ SPECTRE HOST SHIELD v2.0 | USB/BT TRUST + KEYSTROKE GUARD
+🛡️ SPECTRE HOST SHIELD v2.0 | USB/BT TRUST + PRE-ENTER GUARD
 =============================================================================
 [*] Time: {time.strftime('%Y-%m-%d %H:%M:%S')} | Admin PnP Quarantine: {is_admin() and not args.no_pnp} | Mouse Rule: {args.monitor_mice}
 [*] Trust Allowlist: {trust_store.store_path}
+[*] Pre-ENTER Model: loaded={command_guard.classifier.loaded} ({len(command_guard.classifier.weights)} features)
 [*] Defense Layers:
     1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)
-    2. Keystroke Burst Guard (<30ms inter-key latency + auto-repeat filter)
-    3. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit
-    4. Authenticated Telemetry: http://localhost:5001/api/v1/event
+    2. Pre-ENTER Command Guard (Terminal-only Base64 + Payload Classifier)
+    3. Keystroke Burst Guard (<30ms inter-key latency + auto-repeat filter)
+    4. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit
+    5. Authenticated Telemetry: http://localhost:5001/api/v1/event
 -----------------------------------------------------------------------------
 Scanning attached devices (external USB/BT devices require explicit trust)...
 """)
 
     threading.Thread(target=_remediation_worker, daemon=True, name="spectre-remediation").start()
+    threading.Thread(target=_command_alert_worker, daemon=True, name="spectre-cmd-alert").start()
     threading.Thread(target=_approval_prompt_worker, daemon=True, name="spectre-approval-ui").start()
     threading.Thread(target=process_watchdog_loop, daemon=True, name="spectre-watchdog").start()
 
