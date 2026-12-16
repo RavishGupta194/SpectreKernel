@@ -287,8 +287,8 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
             if now < suppress_until:
                 return 1
 
-            # Track Win+R hotkey timing for post-spawn Explorer->shell correlation
-            if vk == ord("R") and ((0x5B in pressed_vks) or (0x5C in pressed_vks)):
+            # Track Win+R / Win+X hotkey timing for post-spawn Explorer->shell correlation
+            if vk in (ord("R"), ord("X")) and ((0x5B in pressed_vks) or (0x5C in pressed_vks)):
                 if process_guard is not None:
                     process_guard.note_suspicious_input("hotkey_win_r")
 

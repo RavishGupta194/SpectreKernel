@@ -36,12 +36,14 @@ from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 try:
     from .file_capability_guard import (
         SavedFileCapabilityGuard,
+        analyze_python_ast,
         extract_script_targets,
         get_foreground_cwds,
     )
 except ImportError:
     from file_capability_guard import (
         SavedFileCapabilityGuard,
+        analyze_python_ast,
         extract_script_targets,
         get_foreground_cwds,
     )
@@ -99,7 +101,9 @@ VK_END = 0x23
 VK_HOME = 0x24
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
+VK_INSERT = 0x2D
 VK_DELETE = 0x2E
+CF_UNICODETEXT = 13
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
 VK_LSHIFT = 0xA0
@@ -151,7 +155,11 @@ _EXEC_SINK_RE = re.compile(
     re.I,
 )
 _MSHTA_LOLBIN_RE = re.compile(
-    r"\b(?:mshta(?:\.exe)?\s+(?:https?://|vbscript:|javascript:|\\\\[^\\\s]+\\)|regsvr32(?:\.exe)?\s+/s\s+/n\s+/u\s+/i:https?://|rundll32(?:\.exe)?\s+javascript:|forfiles\s+/p.*powershell|wmic(?:\.exe)?\s+process\s+call\s+create\b.*\b(?:powershell|pwsh|cmd|mshta|wscript|cscript)\b|python(?:3(?:\.\d+)?)?(?:\.exe)?\b.*?(?:urlopen|urllib\.request|requests\.get).*?(?:\bexec\s*\(|\beval\s*\())",
+    r"\b(?:mshta(?:\.exe)?\s+(?:https?://|vbscript:|javascript:|\\\\[^\\\s]+\\)|regsvr32(?:\.exe)?\s+/s\s+/n\s+/u\s+/i:https?://|rundll32(?:\.exe)?\s+javascript:|forfiles\s+/p.*powershell|wmic(?:\.exe)?\s+process\s+call\s+create\b.*\b(?:powershell|pwsh|cmd|mshta|wscript|cscript)\b|python(?:3(?:\.\d+)?)?(?:\.exe)?\b.*?(?:urlopen|urllib\.request|requests\.get).*?(?:\bexec\s*\(|\beval\s*\()|msiexec(?:\.exe)?\b.*?(?:/[iq]|/[qn]+).*?https?://|\bhh(?:\.exe)?\s+https?://|\bodbcconf(?:\.exe)?\b.*?\bregsvr\b|\bcertreq(?:\.exe)?\b.*?-post\b.*?https?://|\bcurl(?:\.exe)?\b.*?(?:-o|--output)\s+\S+\.(?:exe|dll|bat|cmd|ps1|vbs|hta)\b.*?(?:&&|\|\||;))",
+    re.I,
+)
+_PS_OBF_BYPASS_RE = re.compile(
+    r"(?:\$env:comspec\s*\[|\$pshome\s*\[|(?:\[char\]\s*\d+\s*[\+,]){3,}|['\"]\{0\}\{1\}.*?['\"]\s*-f\s*|&\s*\([^)]*(?:\[char\]|-join\b|-f\s)|\bcmd(?:\.exe)?\b[^\n]*(?:/v:on\b.*![a-z_][a-z0-9_]*!|(?:%[a-z_][a-z0-9_]*:~[\d,-]+%){2,}|\bfor\s+/f\b.*\b(?:curl|iwr|powershell|mshta|certutil)\b))",
     re.I,
 )
 _DEFENDER_TAMPER_RE = re.compile(
@@ -218,6 +226,8 @@ def normalize_and_decode_command(raw_cmd: str) -> Tuple[str, List[str]]:
 
     deobf = text.replace("`", "")
     deobf = _CARET_ESCAPE_RE.sub(r"\1", deobf)
+    deobf = re.sub(r"(?<=[A-Za-z0-9])''(?=[A-Za-z0-9])", "", deobf)
+    deobf = re.sub(r'(?<=[A-Za-z0-9])""(?=[A-Za-z0-9])', "", deobf)
     for _ in range(24):
         nxt = _PS_CONCAT_RE.sub(r"\1\2\4\1", deobf)
         if nxt == deobf:
@@ -243,6 +253,25 @@ def normalize_and_decode_command(raw_cmd: str) -> Tuple[str, List[str]]:
     return combined, decoded
 
 
+def _extract_inline_python_code(raw_cmd: str) -> Optional[str]:
+    text = raw_cmd or ""
+    m = re.search(
+        r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?(?:\s+-[^\s'\"]+)*\s+-c\s+(?P<q>['\"])(?P<code>.+?)(?P=q)",
+        text,
+        flags=re.I | re.S,
+    )
+    if m:
+        return m.group("code")
+    m_unq = re.search(
+        r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?(?:\s+-[^\s'\"]+)*\s+-c\s+(?P<code>.+)$",
+        text,
+        flags=re.I | re.S,
+    )
+    if m_unq:
+        return m_unq.group("code").strip()
+    return None
+
+
 def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str]) -> List[str]:
     """Returns unambiguous high-risk BadUSB / terminal attack indicators."""
     reasons: List[str] = []
@@ -252,7 +281,9 @@ def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str
     if _DL_SRC_RE.search(target) and _EXEC_SINK_RE.search(target):
         reasons.append("Download-and-execute cradle (irm/iwr/curl/certutil + iex/shell)")
     if _MSHTA_LOLBIN_RE.search(target):
-        reasons.append("Living-off-the-land script proxy (mshta/regsvr32/wmic/python-dl)")
+        reasons.append("Living-off-the-land script proxy (mshta/regsvr32/wmic/python-dl/curl-drop)")
+    if _PS_OBF_BYPASS_RE.search(target):
+        reasons.append("Obfuscated interpreter payload (Invoke-Obfuscation / DOSfuscation)")
     if _DEFENDER_TAMPER_RE.search(target):
         reasons.append("Security / Defender / Firewall / ShadowCopy tampering")
     if _CRED_EXFIL_RE.search(target):
@@ -452,6 +483,16 @@ if IS_WINDOWS:
     _u32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _u32.GetKeyState.argtypes = [ctypes.c_int]
     _u32.GetKeyState.restype = ctypes.c_short
+    _u32.OpenClipboard.argtypes = [wintypes.HWND]
+    _u32.OpenClipboard.restype = wintypes.BOOL
+    _u32.CloseClipboard.argtypes = []
+    _u32.CloseClipboard.restype = wintypes.BOOL
+    _u32.GetClipboardData.argtypes = [wintypes.UINT]
+    _u32.GetClipboardData.restype = wintypes.HANDLE
+    _k32.GlobalLock.argtypes = [wintypes.HANDLE]
+    _k32.GlobalLock.restype = ctypes.c_void_p
+    _k32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    _k32.GlobalUnlock.restype = wintypes.BOOL
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _k32.OpenProcess.restype = wintypes.HANDLE
     _k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
@@ -546,7 +587,7 @@ class PreEnterCommandGuard:
         self._cwd_hints: Dict[int, str] = {}
 
     def _evaluate_inline_line(self, line: str) -> Tuple[str, float, List[str]]:
-        v = self.evaluate_command(line, check_files=False)
+        v = self.evaluate_command(line, check_files=False, allow_ml_only=False)
         return v.action, v.probability, v.reasons
 
     def _track_cd_command(self, hwnd: int, cmd: str) -> None:
@@ -608,6 +649,29 @@ class PreEnterCommandGuard:
             return False
         return bool(_u32.GetKeyState(VK_CAPITAL) & 0x0001)
 
+    @staticmethod
+    def _read_clipboard_text(max_chars: int = 16384) -> str:
+        if not IS_WINDOWS:
+            return ""
+        if not _u32.OpenClipboard(None):
+            return ""
+        try:
+            handle = _u32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return ""
+            ptr = _k32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                txt = ctypes.wstring_at(ptr) or ""
+                return txt[:max_chars]
+            finally:
+                _k32.GlobalUnlock(handle)
+        except Exception:
+            return ""
+        finally:
+            _u32.CloseClipboard()
+
     def evaluate_command(
         self,
         raw_cmd: str,
@@ -617,6 +681,7 @@ class PreEnterCommandGuard:
         cwd_candidates: Optional[List[str]] = None,
         check_files: bool = True,
         hwnd: int = 0,
+        allow_ml_only: bool = True,
     ) -> CommandVerdict:
         t0 = time.perf_counter()
         cmd = (raw_cmd or "").strip()
@@ -651,10 +716,10 @@ class PreEnterCommandGuard:
 
         if critical_reasons:
             action = "BLOCK"
-        elif prob >= ml_thresh:
+        elif allow_ml_only and prob >= ml_thresh:
             action = "BLOCK"
             reasons.append(f"Payload Studio classifier match ({prob * 100:.0f}% confidence)")
-        elif (win_r_macro or robotic_timing) and prob >= 0.62 and len(cmd) >= 18:
+        elif allow_ml_only and (win_r_macro or robotic_timing) and prob >= 0.62 and len(cmd) >= 18:
             action = "BLOCK"
             reasons.append(
                 f"Suspicious command ({prob * 100:.0f}%) with {'Win+R macro' if win_r_macro else 'automated cadence'}"
@@ -667,7 +732,14 @@ class PreEnterCommandGuard:
 
         target_file = ""
         if action == "ALLOW" and check_files and self.file_guard is not None:
-            if extract_script_targets(cmd):
+            inline_py = _extract_inline_python_code(cmd)
+            if inline_py:
+                inline_res = analyze_python_ast(inline_py, file_path="<python -c>")
+                if inline_res.action == "BLOCK":
+                    action = "BLOCK"
+                    prob = max(prob, inline_res.probability)
+                    reasons = list(inline_res.reasons)
+            if action == "ALLOW" and extract_script_targets(cmd):
                 search_dirs = self._resolve_search_dirs(hwnd, cwd_candidates)
                 file_verdict = self.file_guard.inspect_command_files(cmd, search_dirs=search_dirs)
                 if file_verdict is not None and file_verdict.action == "BLOCK":
@@ -699,6 +771,7 @@ class PreEnterCommandGuard:
         caps_override: Optional[bool] = None,
         scan_code: int = 0,
         cwd_candidates: Optional[List[str]] = None,
+        paste_override: Optional[str] = None,
     ) -> Optional[CommandVerdict]:
         """
         Processes a single WM_KEYDOWN event. Returns a blocking CommandVerdict ONLY
@@ -711,7 +784,7 @@ class PreEnterCommandGuard:
         alt_down = (VK_MENU in pressed_vks) or (VK_LMENU in pressed_vks) or (VK_RMENU in pressed_vks)
         shift_down = (VK_SHIFT in pressed_vks) or (VK_LSHIFT in pressed_vks) or (VK_RSHIFT in pressed_vks)
 
-        if win_down and vk == ord("R"):
+        if win_down and vk in (ord("R"), ord("X")):
             self._last_win_r_ts = ts
             self.clear_buffer()
             return None
@@ -743,6 +816,48 @@ class PreEnterCommandGuard:
         if vk == VK_ESCAPE:
             self.clear_buffer()
             self._last_key_ts = 0.0
+            return None
+
+        # Intercept terminal Ctrl+V / Shift+Insert clipboard pastes so pasted commands or
+        # multi-line payloads ending in newline are evaluated BEFORE execution.
+        if (ctrl_down and vk == ord("V")) or (shift_down and vk == VK_INSERT):
+            pasted = paste_override if paste_override is not None else self._read_clipboard_text()
+            if pasted:
+                if "\n" in pasted or "\r" in pasted:
+                    win_r_recent = (ts - self._last_win_r_ts) <= 15.0
+                    prefix = "".join(self._buffer[:self._cursor])
+                    lines = [ln.strip() for ln in re.split(r"\r?\n", pasted) if ln.strip()]
+                    if lines:
+                        first_full = (prefix + lines[0]).strip()
+                        check_candidates = [first_full] + lines[1:]
+                        for candidate in check_candidates:
+                            verdict = self.evaluate_command(
+                                candidate,
+                                win_r_macro=win_r_recent,
+                                robotic_timing=True,
+                                target_window=win_label,
+                                cwd_candidates=cwd_candidates,
+                                hwnd=hwnd,
+                            )
+                            if verdict.action == "BLOCK":
+                                self.clear_buffer()
+                                if self.on_blocked_command:
+                                    self.on_blocked_command(verdict)
+                                return verdict
+                        # Tail line stays buffered if user continues editing
+                        if not pasted.endswith(("\n", "\r")):
+                            tail = lines[-1]
+                            self._buffer = list(tail[:16384])
+                            self._cursor = len(self._buffer)
+                        else:
+                            self.clear_buffer()
+                else:
+                    for ch in pasted:
+                        if len(self._buffer) >= 16384:
+                            break
+                        if ch >= " ":
+                            self._buffer.insert(self._cursor, ch)
+                            self._cursor += 1
             return None
 
         if not is_autorepeat and self._last_key_ts > 0.0:

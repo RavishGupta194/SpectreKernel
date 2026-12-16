@@ -32,17 +32,19 @@ except ImportError:
 try:
     from .command_guard import (
         PreEnterCommandGuard,
+        _extract_inline_python_code,
         detect_critical_patterns,
         normalize_and_decode_command,
     )
-    from .file_capability_guard import extract_script_targets
+    from .file_capability_guard import analyze_python_ast, extract_script_targets
 except ImportError:
     from command_guard import (
         PreEnterCommandGuard,
+        _extract_inline_python_code,
         detect_critical_patterns,
         normalize_and_decode_command,
     )
-    from file_capability_guard import extract_script_targets
+    from file_capability_guard import analyze_python_ast, extract_script_targets
 
 
 LOLBIN_PROCESS_NAMES: frozenset[str] = frozenset({
@@ -63,6 +65,10 @@ LOLBIN_PROCESS_NAMES: frozenset[str] = frozenset({
     "regsvcs",
     "cmstp",
     "msiexec",
+    "forfiles",
+    "hh",
+    "odbcconf",
+    "certreq",
 })
 
 SCRIPT_INTERPRETER_NAMES: frozenset[str] = frozenset({
@@ -100,6 +106,7 @@ _SPECTRE_OWN_FILES: Tuple[str, ...] = (
     "device_trust.py",
     "command_guard.py",
     "file_capability_guard.py",
+    "harden_windows.ps1",
     "process_guard.py",
     "corpus_trainer.py",
     "test_step3_guards.py",
@@ -227,9 +234,6 @@ class WindowsProcessGuard:
             return None
 
         norm_name = _norm_proc_name(name)
-        if norm_name not in MONITORED_PROCESS_NAMES:
-            return None
-
         cmd_str = " ".join(str(x) for x in (cmdline_list or []) if x is not None).strip()
         if self._is_self_component(cmd_str):
             return None
@@ -239,7 +243,7 @@ class WindowsProcessGuard:
         target_file = ""
         c2_remote = ""
 
-        # 1. C2 socket port check (high confidence regardless of command-line obfuscation)
+        # 1. C2 socket port check across ALL processes (catches even compiled C/Go/Rust binaries)
         if remote_conns:
             for raddr, rport in remote_conns:
                 if int(rport) in C2_PORTS:
@@ -247,6 +251,20 @@ class WindowsProcessGuard:
                     reasons.append(f"Outbound C2 reverse-shell connection to {c2_remote}")
                     prob = max(prob, 0.99)
                     break
+
+        if norm_name not in MONITORED_PROCESS_NAMES:
+            if not reasons:
+                return None
+            return ProcessThreat(
+                pid=int(pid),
+                ppid=int(ppid),
+                name=name,
+                parent_name=parent_name,
+                cmdline=cmd_str,
+                reasons=reasons[:4],
+                probability=prob,
+                c2_remote=c2_remote,
+            )
 
         # 2. Command-line analysis for LOLBins (with arguments) & script interpreters
         if cmd_str and len(cmdline_list) > 1:
@@ -289,8 +307,8 @@ class WindowsProcessGuard:
                             if r not in reasons:
                                 reasons.append(r)
             else:
-                # For Python / Node / Bash: rely on explicit critical patterns (e.g. urlopen+exec)
-                # and structural AST / script-file capability checks to keep dev workflows FP-free.
+                # For Python / Node / Bash: rely on explicit critical patterns, inline Python -c AST,
+                # and structural script-file capability checks to keep dev workflows FP-free.
                 combined, decoded = normalize_and_decode_command(cmd_str)
                 crit = detect_critical_patterns(combined, cmd_str, decoded)
                 if crit:
@@ -298,17 +316,32 @@ class WindowsProcessGuard:
                     for r in crit:
                         if r not in reasons:
                             reasons.append(r)
-                elif self.command_guard.file_guard is not None and extract_script_targets(cmd_str):
-                    file_res = self.command_guard.file_guard.inspect_command_files(
-                        cmd_str,
-                        search_dirs=[cwd] if cwd else [],
-                    )
-                    if file_res is not None and file_res.action == "BLOCK":
-                        prob = max(prob, file_res.probability)
-                        target_file = file_res.file_path
-                        for r in file_res.reasons:
-                            if r not in reasons:
-                                reasons.append(r)
+                else:
+                    inline_py = None
+                    for idx_arg, tok in enumerate(cmdline_list[1:], start=1):
+                        if str(tok) == "-c" and idx_arg + 1 < len(cmdline_list):
+                            inline_py = str(cmdline_list[idx_arg + 1])
+                            break
+                    if not inline_py:
+                        inline_py = _extract_inline_python_code(cmd_str)
+                    if inline_py:
+                        inline_res = analyze_python_ast(inline_py, file_path="<python -c>")
+                        if inline_res.action == "BLOCK":
+                            prob = max(prob, inline_res.probability)
+                            for r in inline_res.reasons:
+                                if r not in reasons:
+                                    reasons.append(r)
+                    if not reasons and self.command_guard.file_guard is not None and extract_script_targets(cmd_str):
+                        file_res = self.command_guard.file_guard.inspect_command_files(
+                            cmd_str,
+                            search_dirs=[cwd] if cwd else [],
+                        )
+                        if file_res is not None and file_res.action == "BLOCK":
+                            prob = max(prob, file_res.probability)
+                            target_file = file_res.file_path
+                            for r in file_res.reasons:
+                                if r not in reasons:
+                                    reasons.append(r)
 
         if not reasons:
             return None
@@ -331,7 +364,14 @@ class WindowsProcessGuard:
         try:
             proc = psutil.Process(pid)
             name = proc.name() or ""
-            if _norm_proc_name(name) not in MONITORED_PROCESS_NAMES:
+            exe_low = ""
+            try:
+                exe_low = (proc.exe() or "").lower()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                pass
+            is_monitored = _norm_proc_name(name) in MONITORED_PROCESS_NAMES
+            is_temp_bin = any(tok in exe_low for tok in ("\\appdata\\local\\temp\\", "\\users\\public\\", "/tmp/"))
+            if not is_monitored and not is_temp_bin:
                 return None
 
             ppid = proc.ppid()
