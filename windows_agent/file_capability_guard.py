@@ -101,11 +101,11 @@ _WEBHOOK_URL_RE = re.compile(
 
 # PowerShell / Batch / VBS / Bash script capability patterns
 _PS_CAPABILITY_RULES = [
-    ("CAP_PS_PINVOKE_NATIVE", re.compile(r"\bAdd-Type\b.*?\b(?:DllImport|VirtualAlloc|CreateRemoteThread|GetAsyncKeyState|SetWindowsHookEx|capCreateCaptureWindow|CryptUnprotectData|SetCursorPos|mouse_event|keybd_event|SendInput)\b", re.I | re.S)),
+    ("CAP_PS_PINVOKE_NATIVE", re.compile(r"\bAdd-Type\b.*?\b(?:DllImport|VirtualAlloc|CreateRemoteThread|GetAsyncKeyState|SetWindowsHookEx|capCreateCaptureWindow|CryptUnprotectData|SetCursorPos|mouse_event|keybd_event|SendInput|SendMessage|PostMessage)\b", re.I | re.S)),
     ("CAP_PS_MEDIA_OR_SCREEN", re.compile(r"\b(?:MediaCapture|avicap32|CopyFromScreen|System\.Drawing\.Bitmap)\b", re.I)),
     ("CAP_PS_CRYPTO_OR_WIPE", re.compile(r"\bGet-ChildItem\b.*?-Recurse.*?\b(?:RijndaelManaged|AesManaged|CryptoStream|Encrypt|Remove-Item)\b|\b(?:vssadmin\s+delete\s+shadows|wbadmin\s+delete\s+catalog|bcdedit\s+/set.*recoveryenabled\s+no)\b", re.I | re.S)),
     ("CAP_PS_PERSISTENCE", re.compile(r"\b(?:New-ScheduledTask|Register-ScheduledTask|CurrentVersion\\Run)\b|\bschtasks\s+/create\b|\$PROFILE\b", re.I)),
-    ("CAP_PS_KEYLOGGER", re.compile(r"\b(?:GetAsyncKeyState|SetWindowsHookEx)\b|\[System\.Windows\.Forms\.(?:SendKeys|Cursor)\]|SendKeys::SendWait", re.I)),
+    ("CAP_PS_KEYLOGGER", re.compile(r"\b(?:GetAsyncKeyState|SetWindowsHookEx)\b|\[(?:System\.)?Windows\.Forms\.(?:SendKeys|Cursor)\]|SendKeys\]?::Send(?:Wait)?\b|\bWScript\.Shell\b.*?\.(?:SendKeys|Run|Exec|AppActivate)\b", re.I | re.S)),
     ("CAP_PS_TAMPER_DEFENSE", re.compile(r"\b(?:Set-MpPreference|Add-MpPreference)\b.*\b(?:DisableRealtimeMonitoring|ExclusionPath|ExclusionExtension|DisableBehaviorMonitoring|DisableIOAVProtection)\b|\bnetsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off\b|\bDisable-NetAdapter\b|\bnetsh\s+interface\s+set\s+interface\b.*?\bdisable\b", re.I | re.S)),
     ("CAP_PS_CRED_OR_EXFIL", re.compile(r"\b(?:CryptUnprotectData|sekurlsa|mimikatz|cmdkey\s+/list)\b|\bnetsh\s+wlan\s+show\s+profile.*key\s*=\s*clear\b|System\.Net\.Sockets\.TcpClient\b", re.I | re.S)),
     ("CAP_PS_OBFUSCATED_STUNT", re.compile(r"(?:\[char\]\s*\d+\s*[\+,]){3,}|\$env:comspec\s*\[|FromBase64String\b.*?\b(?:IEX|Invoke|ScriptBlock|Assembly)\b", re.I | re.S)),

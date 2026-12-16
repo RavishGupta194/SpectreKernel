@@ -183,8 +183,8 @@ _NET_DISRUPTION_RE = re.compile(
     re.I,
 )
 _INPUT_HIJACK_PRANK_RE = re.compile(
-    r"(?:\[system\.windows\.forms\.cursor\]::position\b|\b(?:setcursorpos|mouse_event|keybd_event|sendinput)\b|sendkeys\.sendwait\b|wscript\.shell.*?\bsendkeys\b)",
-    re.I,
+    r"(?:\[(?:system\.)?windows\.forms\.(?:cursor|sendkeys)\]|sendkeys\]?::send(?:wait)?\b|\b(?:setcursorpos|mouse_event|keybd_event|sendinput)\b|wscript\.shell.*?\.(?:sendkeys|run|exec|appactivate)\b)",
+    re.I | re.S,
 )
 _WIN_EXPLOIT_PATH_RE = re.compile(r"(?:[a-z]:|\\)\\?\$mft(?:\\|$|\s)", re.I)
 

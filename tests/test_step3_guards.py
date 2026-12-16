@@ -470,6 +470,26 @@ def run_tests() -> bool:
         assert guard.evaluate_command("netsh interface set interface \"Wi-Fi\" disable").action == "BLOCK"
         assert guard.evaluate_command("powershell -c \"[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(0,0)\"").action == "BLOCK"
 
+        # ChatGPT-style PS1 script opening Notepad + typing keys via `& "path.ps1"`
+        ps_ws = os.path.join(tmpdir, "notepad_auto_type.ps1")
+        with open(ps_ws, "w", encoding="utf-8") as f:
+            f.write(
+                "Start-Process notepad\n"
+                "Start-Sleep -Seconds 1\n"
+                "$ws = New-Object -ComObject WScript.Shell\n"
+                '$ws.SendKeys("Hello from test")\n'
+            )
+        assert fguard.inspect_file(ps_ws).action == "BLOCK", "WScript.Shell Notepad-typing PS1 missed"
+        assert guard.evaluate_command(f'& "{ps_ws}"').action == "BLOCK", "PowerShell call operator & path.ps1 missed"
+
+        ps_wf = os.path.join(tmpdir, "winforms_send.ps1")
+        with open(ps_wf, "w", encoding="utf-8") as f:
+            f.write(
+                "Add-Type -AssemblyName System.Windows.Forms\n"
+                '[Windows.Forms.SendKeys]::SendWait("Hello")\n'
+            )
+        assert fguard.inspect_file(ps_wf).action == "BLOCK", "WinForms SendKeys PS1 missed"
+
         # Safe Payload Studio Simulator verification (DuckyScript + benign + CLI --stdin --json)
         ducky_annoyance = (
             "DEFAULT_DELAY 20\n"
