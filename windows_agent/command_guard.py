@@ -100,7 +100,9 @@ VK_SPACE = 0x20
 VK_END = 0x23
 VK_HOME = 0x24
 VK_LEFT = 0x25
+VK_UP = 0x26
 VK_RIGHT = 0x27
+VK_DOWN = 0x28
 VK_INSERT = 0x2D
 VK_DELETE = 0x2E
 CF_UNICODETEXT = 13
@@ -187,6 +189,10 @@ _INPUT_HIJACK_PRANK_RE = re.compile(
     re.I | re.S,
 )
 _WIN_EXPLOIT_PATH_RE = re.compile(r"(?:[a-z]:|\\)\\?\$mft(?:\\|$|\s)", re.I)
+_MEDIA_LAUNCH_RE = re.compile(
+    r"(?:microsoft\.windows\.camera:|ms-settings:(?:privacy-webcam|privacy-microphone|camera))",
+    re.I,
+)
 
 
 def _try_decode_base64_blob(blob: str) -> Optional[str]:
@@ -306,6 +312,8 @@ def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str
         reasons.append("Synthetic mouse/keyboard hijack or prank injection API")
     if _WIN_EXPLOIT_PATH_RE.search(target):
         reasons.append("Windows NTFS $MFT kernel crash exploit path")
+    if _MEDIA_LAUNCH_RE.search(target):
+        reasons.append("Unauthorized Windows Camera / Mic hardware URI invocation")
     if decoded and (_DL_SRC_RE.search(" ".join(decoded).lower()) or _EXEC_SINK_RE.search(" ".join(decoded).lower()) or _REVSHELL_RE.search(" ".join(decoded).lower())):
         if "Base64-encoded malicious payload" not in reasons:
             reasons.append("Base64-encoded malicious payload")
@@ -597,6 +605,17 @@ class PreEnterCommandGuard:
         self._last_win_r_ts: float = 0.0
         self._allow_once_hashes: Set[str] = set()
         self._cwd_hints: Dict[int, str] = {}
+        self._pending_blocked_cmd: Dict[int, str] = {}
+        self._history_by_hwnd: Dict[int, List[str]] = {}
+        self._hist_pos_by_hwnd: Dict[int, int] = {}
+
+    def _push_history(self, hwnd: int, cmd: str) -> None:
+        hist = self._history_by_hwnd.setdefault(hwnd, [])
+        if not hist or hist[-1] != cmd:
+            hist.append(cmd)
+            if len(hist) > 30:
+                del hist[0]
+        self._hist_pos_by_hwnd[hwnd] = len(hist)
 
     def _evaluate_inline_line(self, line: str) -> Tuple[str, float, List[str]]:
         v = self.evaluate_command(line, check_files=False, allow_ml_only=False)
@@ -822,11 +841,13 @@ class PreEnterCommandGuard:
 
         if ctrl_down and vk == ord("C"):
             self.clear_buffer()
+            self._pending_blocked_cmd.pop(hwnd, None)
             self._last_key_ts = 0.0
             return None
 
         if vk == VK_ESCAPE:
             self.clear_buffer()
+            self._pending_blocked_cmd.pop(hwnd, None)
             self._last_key_ts = 0.0
             return None
 
@@ -879,11 +900,16 @@ class PreEnterCommandGuard:
 
         if vk == VK_RETURN:
             cmd = "".join(self._buffer).strip()
+            if not cmd:
+                # If previous ENTER on this terminal line was blocked (swallowed), the command
+                # text remains in the OS prompt until cleared or edited: keep re-evaluating it.
+                cmd = self._pending_blocked_cmd.get(hwnd, "").strip()
             win_r_recent = (ts - self._last_win_r_ts) <= 15.0
             robotic = is_robotic_cadence(list(self._dts))
             self.clear_buffer()
             if not cmd:
                 return None
+            self._push_history(hwnd, cmd)
             verdict = self.evaluate_command(
                 cmd,
                 win_r_macro=win_r_recent,
@@ -893,13 +919,46 @@ class PreEnterCommandGuard:
                 hwnd=hwnd,
             )
             if verdict.action == "ALLOW":
+                self._pending_blocked_cmd.pop(hwnd, None)
                 self._track_cd_command(hwnd, cmd)
+            else:
+                self._pending_blocked_cmd[hwnd] = cmd
             if verdict.action == "BLOCK" and self.on_blocked_command:
                 self.on_blocked_command(verdict)
             return verdict
 
         if ctrl_down or alt_down or win_down:
             return None
+
+        if vk == VK_UP:
+            hist = self._history_by_hwnd.get(hwnd) or []
+            if hist:
+                pos = self._hist_pos_by_hwnd.get(hwnd, len(hist))
+                pos = max(0, pos - 1)
+                self._hist_pos_by_hwnd[hwnd] = pos
+                self._buffer = list(hist[pos])
+                self._cursor = len(self._buffer)
+                self._pending_blocked_cmd.pop(hwnd, None)
+            return None
+        if vk == VK_DOWN:
+            hist = self._history_by_hwnd.get(hwnd) or []
+            if hist:
+                pos = self._hist_pos_by_hwnd.get(hwnd, len(hist))
+                pos = min(len(hist), pos + 1)
+                self._hist_pos_by_hwnd[hwnd] = pos
+                if pos < len(hist):
+                    self._buffer = list(hist[pos])
+                    self._cursor = len(self._buffer)
+                else:
+                    self.clear_buffer()
+                self._pending_blocked_cmd.pop(hwnd, None)
+            return None
+
+        if vk in (VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_BACK, VK_DELETE) and not self._buffer:
+            pending = self._pending_blocked_cmd.pop(hwnd, "")
+            if pending:
+                self._buffer = list(pending)
+                self._cursor = len(self._buffer)
 
         if vk == VK_HOME:
             self._cursor = 0
@@ -930,6 +989,7 @@ class PreEnterCommandGuard:
             ch = _vk_to_char(vk, shift_down=shift_down, caps_on=caps_on)
 
         if ch is not None and len(self._buffer) < 16384:
+            self._pending_blocked_cmd.pop(hwnd, None)
             self._buffer.insert(self._cursor, ch)
             self._cursor += 1
         return None

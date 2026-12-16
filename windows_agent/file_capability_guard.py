@@ -108,7 +108,7 @@ _WEBHOOK_URL_RE = re.compile(
 # PowerShell / Batch / VBS / Bash script capability patterns
 _PS_CAPABILITY_RULES = [
     ("CAP_PS_PINVOKE_NATIVE", re.compile(r"\bAdd-Type\b.*?\b(?:DllImport|VirtualAlloc|CreateRemoteThread|GetAsyncKeyState|SetWindowsHookEx|capCreateCaptureWindow|CryptUnprotectData|SetCursorPos|mouse_event|keybd_event|SendInput|SendMessage|PostMessage)\b", re.I | re.S)),
-    ("CAP_PS_MEDIA_OR_SCREEN", re.compile(r"\b(?:MediaCapture|avicap32|CopyFromScreen|System\.Drawing\.Bitmap)\b", re.I)),
+    ("CAP_PS_MEDIA_OR_SCREEN", re.compile(r"\b(?:MediaCapture|avicap32|CopyFromScreen|System\.Drawing\.Bitmap)\b|microsoft\.windows\.camera:|ms-settings:(?:privacy-webcam|privacy-microphone|camera)", re.I)),
     ("CAP_PS_CRYPTO_OR_WIPE", re.compile(r"\bGet-ChildItem\b.*?-Recurse.*?\b(?:RijndaelManaged|AesManaged|CryptoStream|Encrypt|Remove-Item)\b|\b(?:vssadmin\s+delete\s+shadows|wbadmin\s+delete\s+catalog|bcdedit\s+/set.*recoveryenabled\s+no)\b", re.I | re.S)),
     ("CAP_PS_PERSISTENCE", re.compile(r"\b(?:New-ScheduledTask|Register-ScheduledTask|CurrentVersion\\Run)\b|\bschtasks\s+/create\b|\$PROFILE\b", re.I)),
     ("CAP_PS_KEYLOGGER", re.compile(r"\b(?:GetAsyncKeyState|SetWindowsHookEx)\b|\[(?:System\.)?Windows\.Forms\.(?:SendKeys|Cursor)\]|SendKeys\]?::Send(?:Wait)?\b|\bWScript\.Shell\b.*?\.(?:SendKeys|Run|Exec|AppActivate)\b", re.I | re.S)),
@@ -477,6 +477,8 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
             _add("CAP_SQLITE_READ", f"import:{mod}")
         if any(m in mod for m in _CLIPBOARD_MODULES):
             _add("CAP_CLIPBOARD_MOD", f"import:{mod}")
+        if mod.startswith(("win32com", "comtypes")):
+            _add("CAP_COM_AUTOMATION", f"import:{mod}")
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -486,7 +488,7 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
                 _add("CAP_NETWORK_EXFIL", "webhook_url")
             if "currentversion\\run" in low_val:
                 _add("CAP_OS_PERSISTENCE", "registry_run_key")
-            if any(k in low_val for k in ("videocapture", "mediacapture", "avicap32", "setwindowshookex")):
+            if any(k in low_val for k in ("videocapture", "mediacapture", "avicap32", "setwindowshookex", "microsoft.windows.camera:")):
                 _add("CAP_MEDIA_OR_HOOK_API", low_val[:48])
             if any(m in low_val for m in _BROWSER_SECRET_MARKERS):
                 _add("CAP_BROWSER_SECRET_PATH", low_val[:48])
@@ -595,7 +597,7 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
         reasons.append("Interactive reverse shell or silent network dropper capability")
     if "CAP_SUBPROCESS_LOLBIN" in caps:
         reasons.append("Python subprocess executes high-risk Windows LOLBin / security tamper command")
-    if "CAP_WSH_COM_NAME" in caps:
+    if "CAP_WSH_COM_NAME" in caps and "CAP_COM_AUTOMATION" in caps:
         reasons.append("COM WScript.Shell automation inside Python script")
     if "CAP_NATIVE_INJECT" in caps:
         reasons.append(f"Native process/memory APIs ({', '.join(sorted(caps['CAP_NATIVE_INJECT'])[:2])})")

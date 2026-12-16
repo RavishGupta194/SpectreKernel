@@ -106,6 +106,7 @@ _SPECTRE_OWN_FILES: Tuple[str, ...] = (
     "device_trust.py",
     "command_guard.py",
     "file_capability_guard.py",
+    "test_payload.py",
     "harden_windows.ps1",
     "process_guard.py",
     "corpus_trainer.py",

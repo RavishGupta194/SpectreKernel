@@ -174,6 +174,7 @@ def run_tests() -> bool:
         for rel_benign in (
             ("windows_agent", "corpus_trainer.py"),
             ("windows_agent", "device_trust.py"),
+            ("windows_agent", "test_payload.py"),
         ):
             r_ok = fguard.inspect_file(os.path.join(REPO_ROOT, *rel_benign))
             assert r_ok.action == "ALLOW", f"False positive on {rel_benign}: {r_ok}"
@@ -558,6 +559,27 @@ def run_tests() -> bool:
                 '[Windows.Forms.SendKeys]::SendWait("Hello")\n'
             )
         assert fguard.inspect_file(ps_wf).action == "BLOCK", "WinForms SendKeys PS1 missed"
+
+        # Camera URI launcher inside PS1 + direct command (`Start-Process "microsoft.windows.camera:"`)
+        ps_cam_uri = os.path.join(tmpdir, "cam_app.ps1")
+        with open(ps_cam_uri, "w", encoding="utf-8") as f:
+            f.write('Start-Process "microsoft.windows.camera:"\n')
+        assert fguard.inspect_file(ps_cam_uri).action == "BLOCK", "microsoft.windows.camera: URI PS1 missed"
+        assert guard.evaluate_command(f'& "{ps_cam_uri}"').action == "BLOCK"
+        assert guard.evaluate_command('Start-Process "microsoft.windows.camera:"').action == "BLOCK"
+
+        # Repeated ENTER on still-sitting blocked prompt + Up-Arrow (VK_UP) history recall re-evaluation
+        guard.clear_buffer()
+        v1_cam = _type_command_headless(guard, f'& "{ps_cam_uri}"', hwnd=8888, win_label="CASCADIA_HOSTING_WINDOW_CLASS")
+        assert v1_cam is not None and v1_cam.action == "BLOCK"
+        # Pressing ENTER again without retyping (line still in prompt after swallowed ENTER) MUST stay BLOCKED
+        v2_cam = guard.handle_key_down(VK_RETURN, set(), now=310.0, context_override=(8888, True, "CASCADIA_HOSTING_WINDOW_CLASS"))
+        assert v2_cam is not None and v2_cam.action == "BLOCK", "2nd ENTER bypassed still-sitting blocked command!"
+        # Pressing Ctrl+C clears pending, then Up Arrow recalls command cleanly and still BLOCKs on ENTER
+        guard.handle_key_down(ord("C"), {0x11}, now=311.0, context_override=(8888, True, "CASCADIA_HOSTING_WINDOW_CLASS"))
+        guard.handle_key_down(0x26, set(), now=312.0, context_override=(8888, True, "CASCADIA_HOSTING_WINDOW_CLASS"))  # VK_UP
+        v3_up = guard.handle_key_down(VK_RETURN, set(), now=313.0, context_override=(8888, True, "CASCADIA_HOSTING_WINDOW_CLASS"))
+        assert v3_up is not None and v3_up.action == "BLOCK", "VK_UP recalled script bypassed Pre-ENTER check!"
 
         # Safe Payload Studio Simulator verification (DuckyScript + benign + CLI --stdin --json)
         ducky_annoyance = (
