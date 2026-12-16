@@ -34,8 +34,8 @@ except ImportError:
 IS_WINDOWS = sys.platform.startswith("win")
 MAX_SCAN_FILE_BYTES = 512 * 1024
 
-_SCRIPT_EXTS = (".py", ".pyw", ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta", ".sh")
-_PYTHON_RUNNERS = frozenset({"python", "python.exe", "python3", "python3.exe", "py", "py.exe"})
+_SCRIPT_EXTS = (".py", ".pyw", ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".sh")
+_PYTHON_RUNNERS = frozenset({"python", "python.exe", "pythonw", "pythonw.exe", "python3", "python3.exe", "py", "py.exe"})
 _PS_RUNNERS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
 _WSH_RUNNERS = frozenset({"wscript", "wscript.exe", "cscript", "cscript.exe", "mshta", "mshta.exe"})
 _BASH_RUNNERS = frozenset({"bash", "bash.exe", "sh", "sh.exe", "zsh", "dash"})
@@ -70,7 +70,13 @@ _DECODE_OR_FETCH_SUFFIXES = (
 )
 _NATIVE_INJECT_SUFFIXES = (
     "virtualalloc", "virtualallocex", "createremotethread", "writeprocessmemory",
-    "rtlmovememory", "ntallocatevirtualmemory", "shellexecutew",
+    "rtlmovememory", "ntallocatevirtualmemory", "shellexecutew", "shellexecutea",
+    "winexec", "setcursorpos", "mouse_event", "keybd_event", "sendinput",
+    "sendmessage", "postmessage", "mcisendstring",
+)
+_LOLBIN_IN_PY_RE = re.compile(
+    r"(?:\b(?:vssadmin\s+delete\s+shadows|schtasks\s+/create|netsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off|netsh\s+interface\s+set\s+interface.*?\bdisable\b|set-mppreference|disable-netadapter|frombase64string|downloadstring|certutil\s+.*-(?:urlcache|decode)|bitsadmin\s+.*/transfer|regsvr32\s+/s\s+/n\s+/u\s+/i:|mshta\s+https?://)\b|\b(?:powershell|pwsh|cmd)(?:\.exe)?\b.*?(?:-w(?:indowstyle)?\s*(?:hidden|1\b)|\s-(?:enc|encodedcommand)\b|\biex\b|\birm\b|\biwr\b))",
+    re.I,
 )
 _CRED_STEAL_SUFFIXES = ("cryptunprotectdata", "win32crypt.cryptunprotectdata")
 _CLIPBOARD_MODULES = ("pyperclip", "win32clipboard")
@@ -108,24 +114,26 @@ _PS_CAPABILITY_RULES = [
     ("CAP_PS_KEYLOGGER", re.compile(r"\b(?:GetAsyncKeyState|SetWindowsHookEx)\b|\[(?:System\.)?Windows\.Forms\.(?:SendKeys|Cursor)\]|SendKeys\]?::Send(?:Wait)?\b|\bWScript\.Shell\b.*?\.(?:SendKeys|Run|Exec|AppActivate)\b", re.I | re.S)),
     ("CAP_PS_TAMPER_DEFENSE", re.compile(r"\b(?:Set-MpPreference|Add-MpPreference)\b.*\b(?:DisableRealtimeMonitoring|ExclusionPath|ExclusionExtension|DisableBehaviorMonitoring|DisableIOAVProtection)\b|\bnetsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off\b|\bDisable-NetAdapter\b|\bnetsh\s+interface\s+set\s+interface\b.*?\bdisable\b", re.I | re.S)),
     ("CAP_PS_CRED_OR_EXFIL", re.compile(r"\b(?:CryptUnprotectData|sekurlsa|mimikatz|cmdkey\s+/list)\b|\bnetsh\s+wlan\s+show\s+profile.*key\s*=\s*clear\b|System\.Net\.Sockets\.TcpClient\b", re.I | re.S)),
-    ("CAP_PS_OBFUSCATED_STUNT", re.compile(r"(?:\[char\]\s*\d+\s*[\+,]){3,}|\$env:comspec\s*\[|FromBase64String\b.*?\b(?:IEX|Invoke|ScriptBlock|Assembly)\b", re.I | re.S)),
+    ("CAP_PS_OBFUSCATED_STUNT", re.compile(r"(?:\[char\]\s*\d+\s*[\+,]){3,}|\$env:comspec\s*\[|(?:FromBase64String|GZipStream|DeflateStream|MemoryStream)\b.*?\b(?:IEX|Invoke|ScriptBlock|Assembly)\b|\[ScriptBlock\]::Create\s*\(", re.I | re.S)),
+    ("CAP_PS_WMI_OR_CLIPBOARD", re.compile(r"(?:Invoke-(?:Wmi|Cim)Method|\[WMICLASS\].*?Win32_Process).*?Create\b|(?:Set-Clipboard|Get-Clipboard|Windows\.Clipboard).*?(?:while\s*\(|Invoke-RestMethod|WebClient)", re.I | re.S)),
 ]
 _BAT_RULES = [
-    ("CAP_BAT_DESTRUCTIVE_WIPE", re.compile(r"\bdel\s+/[fsq]{1,4}\s+/[fsq]{1,4}\b|\bvssadmin\s+delete\s+shadows\b|\bbcdedit\s+/set.*recoveryenabled\s+no\b|\bcipher\s+/w:", re.I)),
-    ("CAP_BAT_LOLBIN_DROP", re.compile(r"\bcertutil\b.*(?:-urlcache|-decode)\b|\bbitsadmin\b.*/transfer\b|\bmshta\s+https?://|\bregsvr32\b.*/i:https?://", re.I)),
+    ("CAP_BAT_DESTRUCTIVE_WIPE", re.compile(r"\bdel\s+/[fsq]{1,4}\s+/[fsq]{1,4}\b|\brm(?:dir)?\s+/[sq]{1,2}\b.*?(?:c:\\|%?userprofile%|%?appdata%)|\bvssadmin\s+delete\s+shadows\b|\bbcdedit\s+/set.*recoveryenabled\s+no\b|\bcipher\s+/w:", re.I)),
+    ("CAP_BAT_LOLBIN_DROP", re.compile(r"\bcertutil\b.*(?:-urlcache|-decode)\b|\bbitsadmin\b.*/transfer\b|\bmshta\s+https?://|\bregsvr32\b.*/i:https?://|\bwmic\s+process\s+call\s+create\b", re.I)),
+    ("CAP_BAT_TAMPER_OR_PERSIST", re.compile(r"\bnetsh\s+(?:advfirewall\s+set\s+allprofiles\s+state\s+off|wlan\s+show\b.*key\s*=\s*clear|interface\s+set\s+interface\b.*?\bdisable\b)|\bschtasks\s+/create\b|\breg\s+(?:add\s+.*\\CurrentVersion\\Run|save\s+hklm\\(?:sam|system|security))\b|\bfor\s+/f\b.*?(?:curl|iwr|powershell|mshta|certutil)\b", re.I)),
 ]
 _VBS_WSH_RULES = [
-    ("CAP_VBS_HIDDEN_EXEC", re.compile(r"WScript\.Shell.*?\.(?:Run|Exec)\b.*,\s*0\b|\bShell\.Application\b.*?\.ShellExecute\b|\bpowershell(?:\.exe)?\b", re.I | re.S)),
+    ("CAP_VBS_HIDDEN_EXEC", re.compile(r"(?:WScript\.Shell|ActiveXObject\s*\(\s*['\"]WScript\.Shell['\"]\)).*?\.(?:Run|Exec|SendKeys|AppActivate)\b|\bShell\.Application\b.*?\.ShellExecute\b|\bpowershell(?:\.exe)?\b|\bcmd(?:\.exe)?\s+/c\b", re.I | re.S)),
     ("CAP_VBS_DOWNLOAD_DROP", re.compile(r"\b(?:MSXML2\.|WinHttp\.WinHttpRequest|ADODB\.Stream)\b", re.I)),
-    ("CAP_VBS_OBFUSCATED_EVAL", re.compile(r"\bExecute(?:Global)?\s*\(.*?\b(?:Chr|StrReverse|Split)\b", re.I | re.S)),
+    ("CAP_VBS_OBFUSCATED_EVAL", re.compile(r"\bExecute(?:Global)?\s*\(.*?\b(?:Chr|StrReverse|Split)\b|#@~\^|\b(?:eval|unescape)\s*\(.*?ActiveXObject\b", re.I | re.S)),
 ]
 _BASH_SH_RULES = [
     ("CAP_SH_DOWNLOAD_EXEC", re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:ba)?sh\b", re.I)),
-    ("CAP_SH_REVSHELL", re.compile(r"/dev/tcp/\d|bash\s+-i\s+>&|\bnc(?:at)?\b.*\s-e\s|\bmkfifo\b.*\b(?:sh|nc)\b", re.I)),
+    ("CAP_SH_REVSHELL", re.compile(r"/dev/tcp/\d|bash\s+-i\s+>&|\bnc(?:at)?\b.*\s-e\s|\bmkfifo\b.*\b(?:sh|nc)\b|\bsocat\b.*\bexec:|\b(?:perl|php|ruby)\b.*?(?:socket|fsockopen)", re.I)),
     ("CAP_SH_DESTRUCTIVE_FS", re.compile(r"\brm\s+-[rf]{1,4}\s+(?:/|~|\$HOME|\$PWD|\*)|\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/", re.I)),
-    ("CAP_SH_SPY_MEDIA", re.compile(r"\b(?:ffmpeg|fswebcam|arecord|sox|scrot|xinput\s+test|xdotool)\b.*(?:/dev/video|pulse|alsa|key|screen)", re.I)),
+    ("CAP_SH_SPY_MEDIA", re.compile(r"\b(?:ffmpeg|fswebcam|arecord|sox|scrot|xinput\s+test|xdotool)\b.*(?:/dev/video|pulse|alsa|key|screen)|(?:xclip|xsel|wl-paste|screencapture|import\s+-window)\b.*?(?:curl|wget|\bnc\b)", re.I)),
     ("CAP_SH_WIN_CROSS_EXEC", re.compile(r"\b(?:powershell|pwsh|cmd)\.exe\b.*(?:-enc|-w\s+hidden|iex|downloadstring|/c)", re.I)),
-    ("CAP_SH_SHELL_PROFILE_OR_NET", re.compile(r">>\s*(?:~/|\$HOME/)?\.(?:bashrc|zshrc|bash_aliases|profile)\b|\bnmcli\s+radio\s+wifi\s+off\b|\brfkill\s+block\b", re.I)),
+    ("CAP_SH_SHELL_PROFILE_OR_NET", re.compile(r">>\s*(?:~/|\$HOME/)?\.(?:bashrc|zshrc|bash_aliases|profile|ssh/authorized_keys)\b|\bnmcli\s+radio\s+wifi\s+off\b|\brfkill\s+block\b|\bcrontab\b.*(?:curl|wget|/dev/tcp)", re.I)),
     ("CAP_HAK5_PAYLOAD_FRAMEWORK", re.compile(r"\b(?:ATTACKMODE\s+(?:HID|STORAGE|ECM|RNDIS|SERIAL)|QUACK\s+(?:STRING|GUI|DELAY)|DUCKYSCRIPT_USER_CONFIRMED|LIST_PICKER\b|RINGTONE\b)", re.I)),
 ]
 
@@ -329,7 +337,7 @@ def get_foreground_cwds(hwnd: int) -> List[str]:
     try:
         proc = psutil.Process(int(pid.value))
         name = proc.name().lower()
-        if name in ("windowsterminal.exe", "openconsole.exe", "wt.exe"):
+        if name in ("windowsterminal.exe", "openconsole.exe", "wt.exe", "conhost.exe"):
             children = proc.children(recursive=True)
             # Check newest child shell tabs first
             for child in reversed(children):
@@ -482,6 +490,8 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
                 _add("CAP_MEDIA_OR_HOOK_API", low_val[:48])
             if any(m in low_val for m in _BROWSER_SECRET_MARKERS):
                 _add("CAP_BROWSER_SECRET_PATH", low_val[:48])
+            if "wscript.shell" in low_val:
+                _add("CAP_WSH_COM_NAME", "wscript.shell")
 
         elif isinstance(node, ast.Attribute):
             resolved = _expand_alias(_dotted_name(node), aliases)
@@ -528,6 +538,19 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
                 _add("CAP_REVSHELL_PRIMITIVE", resolved)
             if _matches_api(resolved, _PROC_SPAWN_SUFFIXES):
                 _add("CAP_PROC_EXEC", resolved)
+                # Inspect static command strings passed to subprocess/os.system for LOLBin abuse
+                arg_parts: List[str] = []
+                for arg in node.args[:2]:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        arg_parts.append(arg.value)
+                    elif isinstance(arg, (ast.List, ast.Tuple)):
+                        for elt in arg.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                arg_parts.append(elt.value)
+                if arg_parts:
+                    joined_proc_cmd = " ".join(arg_parts)
+                    if _LOLBIN_IN_PY_RE.search(joined_proc_cmd):
+                        _add("CAP_SUBPROCESS_LOLBIN", joined_proc_cmd[:64])
             if _matches_api(resolved, _NETWORK_CALL_SUFFIXES):
                 if resolved.endswith((".connect", ".connect_ex")):
                     _add("CAP_SOCKET_CONNECT", resolved)
@@ -570,6 +593,10 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
     ) or ("CAP_HIDDEN_PROCESS_FLAG" in caps and ("CAP_NETWORK_EXFIL" in caps or "CAP_NETWORK_CAPABLE" in caps)):
         _add("CAP_REVSHELL_OR_DROPPER", "shell+network_or_dup2")
         reasons.append("Interactive reverse shell or silent network dropper capability")
+    if "CAP_SUBPROCESS_LOLBIN" in caps:
+        reasons.append("Python subprocess executes high-risk Windows LOLBin / security tamper command")
+    if "CAP_WSH_COM_NAME" in caps:
+        reasons.append("COM WScript.Shell automation inside Python script")
     if "CAP_NATIVE_INJECT" in caps:
         reasons.append(f"Native process/memory APIs ({', '.join(sorted(caps['CAP_NATIVE_INJECT'])[:2])})")
     if "CAP_OS_PERSISTENCE" in caps:
@@ -656,7 +683,7 @@ class SavedFileCapabilityGuard:
         cleaned_text = re.sub(r"<#.*?#>", " ", text, flags=re.S)
         joined = re.sub(r"[`\^\\]\r?\n\s*", " ", cleaned_text)
         ext_low = (ext or "").lower()
-        if ext_low == ".ps1":
+        if ext_low in (".ps1", ".psm1"):
             active_rules = _PS_CAPABILITY_RULES
         elif ext_low in (".bat", ".cmd"):
             active_rules = _BAT_RULES

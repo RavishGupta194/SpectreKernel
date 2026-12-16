@@ -50,7 +50,7 @@ def _infer_script_ext(raw_text: str, filename: str = "", ext_hint: str = "") -> 
     if ext_hint:
         return ext_hint if ext_hint.startswith(".") else "." + ext_hint
     ext = os.path.splitext(filename or "")[1].lower()
-    if ext in (".py", ".pyw", ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta", ".sh"):
+    if ext in (".py", ".pyw", ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".sh"):
         return ext
 
     low = (raw_text or "").lstrip().lower()

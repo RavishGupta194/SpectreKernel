@@ -264,14 +264,14 @@ def normalize_and_decode_command(raw_cmd: str) -> Tuple[str, List[str]]:
 def _extract_inline_python_code(raw_cmd: str) -> Optional[str]:
     text = raw_cmd or ""
     m = re.search(
-        r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?(?:\s+-[^\s'\"]+)*\s+-c\s+(?P<q>['\"])(?P<code>.+?)(?P=q)",
+        r"\b(?:pythonw?(?:3(?:\.\d+)?)?|pyw?)(?:\.exe)?(?:\s+-[^\s'\"]+)*\s+-c\s+(?P<q>['\"])(?P<code>.+?)(?P=q)",
         text,
         flags=re.I | re.S,
     )
     if m:
         return m.group("code")
     m_unq = re.search(
-        r"\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?(?:\s+-[^\s'\"]+)*\s+-c\s+(?P<code>.+)$",
+        r"\b(?:pythonw?(?:3(?:\.\d+)?)?|pyw?)(?:\.exe)?(?:\s+-[^\s'\"]+)*\s+-c\s+(?P<code>.+)$",
         text,
         flags=re.I | re.S,
     )
