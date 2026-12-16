@@ -28,6 +28,7 @@ from file_capability_guard import (
     get_foreground_cwds,
 )
 from process_guard import WindowsProcessGuard
+from test_payload import evaluate_pasted_payload
 
 VK_RETURN = 0x0D
 
@@ -462,6 +463,33 @@ def run_tests() -> bool:
         ) is None
         v_paste_bad = guard.handle_key_down(VK_RETURN, set(), now=220.2, context_override=(4242, True, "powershell.exe"))
         assert v_paste_bad is not None and v_paste_bad.action == "BLOCK", "Single-line Ctrl+V + ENTER attack bypassed!"
+
+        # Prank / Disruptive Payload Rules ("Mother of All Annoyances"-style aliases, Wi-Fi disable, Cursor hijack)
+        assert guard.evaluate_command("echo \"alias cd='ls'\" >> ~/.zshrc").action == "BLOCK"
+        assert guard.evaluate_command("Disable-NetAdapter -Name 'Wi-Fi' -Confirm:$false").action == "BLOCK"
+        assert guard.evaluate_command("netsh interface set interface \"Wi-Fi\" disable").action == "BLOCK"
+        assert guard.evaluate_command("powershell -c \"[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(0,0)\"").action == "BLOCK"
+
+        # Safe Payload Studio Simulator verification (DuckyScript + benign + CLI --stdin --json)
+        ducky_annoyance = (
+            "DEFAULT_DELAY 20\n"
+            "GUI r\n"
+            "DELAY 300\n"
+            "STRING powershell -c \"[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(50,50); Disable-NetAdapter -Name Wi-Fi -Confirm:$false\"\n"
+            "ENTER\n"
+        )
+        sim_rep = evaluate_pasted_payload(ducky_annoyance, filename="annoyance.txt")
+        assert sim_rep["overall_text_verdict"] == "BLOCKED" and sim_rep["step2_pre_enter"]["verdict"] == "BLOCK"
+        benign_rep = evaluate_pasted_payload("git status\npython --version\n", filename="safe.txt")
+        assert benign_rep["overall_text_verdict"] == "NOT_BLOCKED_BY_TEXT"
+        cli_sim = subprocess.run(
+            [sys.executable, os.path.join(WIN_AGENT_DIR, "test_payload.py"), "--stdin", "--json"],
+            input=ducky_annoyance,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert cli_sim.returncode == 0 and '"overall_text_verdict": "BLOCKED"' in cli_sim.stdout
 
         # Live scan_once() smoke check with harmless sleeper child -> 0 false kills
         pguard.prime_baseline()

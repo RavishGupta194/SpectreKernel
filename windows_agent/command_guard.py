@@ -175,7 +175,15 @@ _REVSHELL_RE = re.compile(
     re.I,
 )
 _PERSIST_RE = re.compile(
-    r"(?:>>\s*~/\.bashrc\b|>>\s*\.bashrc\b|\bschtasks\s+/create\b.*(?:powershell|cmd\.exe|mshta|http)|\breg\s+add\b.*\\currentversion\\run\b)",
+    r"(?:>>\s*(?:~/|\$HOME/)?\.(?:bashrc|zshrc|bash_aliases|profile)\b|>>\s*\.bashrc\b|\badd-content\b.*\$profile\b|>>\s*\$profile\b|\bschtasks\s+/create\b.*(?:powershell|cmd\.exe|mshta|http)|\breg\s+add\b.*\\currentversion\\run\b)",
+    re.I,
+)
+_NET_DISRUPTION_RE = re.compile(
+    r"(?:\bnetsh\s+interface\s+set\s+interface\b.*?\bdisable\b|\bdisable-netadapter\b|\bnmcli\s+radio\s+wifi\s+off\b|\brfkill\s+block\b)",
+    re.I,
+)
+_INPUT_HIJACK_PRANK_RE = re.compile(
+    r"(?:\[system\.windows\.forms\.cursor\]::position\b|\b(?:setcursorpos|mouse_event|keybd_event|sendinput)\b|sendkeys\.sendwait\b|wscript\.shell.*?\bsendkeys\b)",
     re.I,
 )
 _WIN_EXPLOIT_PATH_RE = re.compile(r"(?:[a-z]:|\\)\\?\$mft(?:\\|$|\s)", re.I)
@@ -291,7 +299,11 @@ def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str
     if _REVSHELL_RE.search(target):
         reasons.append("Reverse shell / socket redirect one-liner")
     if _PERSIST_RE.search(target):
-        reasons.append("Persistence creation (Scheduled Task / Run key / .bashrc drop)")
+        reasons.append("Persistence / shell profile hijack (Scheduled Task / Run key / .bashrc/.zshrc/$PROFILE)")
+    if _NET_DISRUPTION_RE.search(target):
+        reasons.append("Unauthorized network / Wi-Fi adapter disruption")
+    if _INPUT_HIJACK_PRANK_RE.search(target):
+        reasons.append("Synthetic mouse/keyboard hijack or prank injection API")
     if _WIN_EXPLOIT_PATH_RE.search(target):
         reasons.append("Windows NTFS $MFT kernel crash exploit path")
     if decoded and (_DL_SRC_RE.search(" ".join(decoded).lower()) or _EXEC_SINK_RE.search(" ".join(decoded).lower()) or _REVSHELL_RE.search(" ".join(decoded).lower())):

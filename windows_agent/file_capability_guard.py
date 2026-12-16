@@ -101,12 +101,12 @@ _WEBHOOK_URL_RE = re.compile(
 
 # PowerShell / Batch / VBS / Bash script capability patterns
 _PS_CAPABILITY_RULES = [
-    ("CAP_PS_PINVOKE_NATIVE", re.compile(r"\bAdd-Type\b.*?\b(?:DllImport|VirtualAlloc|CreateRemoteThread|GetAsyncKeyState|SetWindowsHookEx|capCreateCaptureWindow|CryptUnprotectData)\b", re.I | re.S)),
+    ("CAP_PS_PINVOKE_NATIVE", re.compile(r"\bAdd-Type\b.*?\b(?:DllImport|VirtualAlloc|CreateRemoteThread|GetAsyncKeyState|SetWindowsHookEx|capCreateCaptureWindow|CryptUnprotectData|SetCursorPos|mouse_event|keybd_event|SendInput)\b", re.I | re.S)),
     ("CAP_PS_MEDIA_OR_SCREEN", re.compile(r"\b(?:MediaCapture|avicap32|CopyFromScreen|System\.Drawing\.Bitmap)\b", re.I)),
     ("CAP_PS_CRYPTO_OR_WIPE", re.compile(r"\bGet-ChildItem\b.*?-Recurse.*?\b(?:RijndaelManaged|AesManaged|CryptoStream|Encrypt|Remove-Item)\b|\b(?:vssadmin\s+delete\s+shadows|wbadmin\s+delete\s+catalog|bcdedit\s+/set.*recoveryenabled\s+no)\b", re.I | re.S)),
-    ("CAP_PS_PERSISTENCE", re.compile(r"\b(?:New-ScheduledTask|Register-ScheduledTask|CurrentVersion\\Run)\b|\bschtasks\s+/create\b", re.I)),
-    ("CAP_PS_KEYLOGGER", re.compile(r"\b(?:GetAsyncKeyState|SetWindowsHookEx|\[System\.Windows\.Forms\.SendKeys\])\b", re.I)),
-    ("CAP_PS_TAMPER_DEFENSE", re.compile(r"\b(?:Set-MpPreference|Add-MpPreference)\b.*\b(?:DisableRealtimeMonitoring|ExclusionPath|ExclusionExtension|DisableBehaviorMonitoring|DisableIOAVProtection)\b|\bnetsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off\b", re.I | re.S)),
+    ("CAP_PS_PERSISTENCE", re.compile(r"\b(?:New-ScheduledTask|Register-ScheduledTask|CurrentVersion\\Run)\b|\bschtasks\s+/create\b|\$PROFILE\b", re.I)),
+    ("CAP_PS_KEYLOGGER", re.compile(r"\b(?:GetAsyncKeyState|SetWindowsHookEx)\b|\[System\.Windows\.Forms\.(?:SendKeys|Cursor)\]|SendKeys::SendWait", re.I)),
+    ("CAP_PS_TAMPER_DEFENSE", re.compile(r"\b(?:Set-MpPreference|Add-MpPreference)\b.*\b(?:DisableRealtimeMonitoring|ExclusionPath|ExclusionExtension|DisableBehaviorMonitoring|DisableIOAVProtection)\b|\bnetsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off\b|\bDisable-NetAdapter\b|\bnetsh\s+interface\s+set\s+interface\b.*?\bdisable\b", re.I | re.S)),
     ("CAP_PS_CRED_OR_EXFIL", re.compile(r"\b(?:CryptUnprotectData|sekurlsa|mimikatz|cmdkey\s+/list)\b|\bnetsh\s+wlan\s+show\s+profile.*key\s*=\s*clear\b|System\.Net\.Sockets\.TcpClient\b", re.I | re.S)),
     ("CAP_PS_OBFUSCATED_STUNT", re.compile(r"(?:\[char\]\s*\d+\s*[\+,]){3,}|\$env:comspec\s*\[|FromBase64String\b.*?\b(?:IEX|Invoke|ScriptBlock|Assembly)\b", re.I | re.S)),
 ]
@@ -125,6 +125,7 @@ _BASH_SH_RULES = [
     ("CAP_SH_DESTRUCTIVE_FS", re.compile(r"\brm\s+-[rf]{1,4}\s+(?:/|~|\$HOME|\$PWD|\*)|\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/", re.I)),
     ("CAP_SH_SPY_MEDIA", re.compile(r"\b(?:ffmpeg|fswebcam|arecord|sox|scrot|xinput\s+test|xdotool)\b.*(?:/dev/video|pulse|alsa|key|screen)", re.I)),
     ("CAP_SH_WIN_CROSS_EXEC", re.compile(r"\b(?:powershell|pwsh|cmd)\.exe\b.*(?:-enc|-w\s+hidden|iex|downloadstring|/c)", re.I)),
+    ("CAP_SH_SHELL_PROFILE_OR_NET", re.compile(r">>\s*(?:~/|\$HOME/)?\.(?:bashrc|zshrc|bash_aliases|profile)\b|\bnmcli\s+radio\s+wifi\s+off\b|\brfkill\s+block\b", re.I)),
     ("CAP_HAK5_PAYLOAD_FRAMEWORK", re.compile(r"\b(?:ATTACKMODE\s+(?:HID|STORAGE|ECM|RNDIS|SERIAL)|QUACK\s+(?:STRING|GUI|DELAY)|DUCKYSCRIPT_USER_CONFIRMED|LIST_PICKER\b|RINGTONE\b)", re.I)),
 ]
 
