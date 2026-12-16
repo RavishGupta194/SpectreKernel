@@ -52,6 +52,7 @@ from device_trust import (
     get_default_trust_file,
     is_admin,
 )
+from process_guard import ProcessThreat, WindowsProcessGuard
 
 LOGS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "logs"))
 NODE_TOKEN_FILE = os.path.join(LOGS_DIR, "node_auth.token")
@@ -171,6 +172,7 @@ approval_queue = queue.Queue(maxsize=32)
 trust_store = None
 trust_monitor = None
 command_guard = None
+process_guard = None
 gui_prompts_enabled = True
 _prompt_lock = threading.Lock()
 _active_prompt = {"root": None, "instance_id": None}
@@ -183,13 +185,14 @@ def send_alert_to_dashboard(
     rule_id="RULE_001_BADUSB_INJECTION",
     target="Windows Raw Input Subsystem (WH_KEYBOARD_LL)",
     action="BLOCKED (DROPPED & KILLED)",
+    pid=0,
 ):
     """Posts neutralized threat alert to SpectreKernel engine /api/v1/event"""
     def _post():
         url = "http://localhost:5001/api/v1/event"
         payload = {
             "name": name,
-            "pid": 0,
+            "pid": int(pid or 0),
             "rule": rule_id,
             "desc": f"{attack_desc} (Speed: ~{speed_wpm} WPM)." if speed_wpm else attack_desc,
             "target": target,
@@ -284,7 +287,12 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
             if now < suppress_until:
                 return 1
 
-            # Layer 2: Pre-ENTER Terminal & Run Command Guard (<1ms evaluation)
+            # Track Win+R hotkey timing for post-spawn Explorer->shell correlation
+            if vk == ord("R") and ((0x5B in pressed_vks) or (0x5C in pressed_vks)):
+                if process_guard is not None:
+                    process_guard.note_suspicious_input("hotkey_win_r")
+
+            # Layer 2: Pre-ENTER Terminal & Run Command Guard (<1ms evaluation + AST script scan)
             if command_guard is not None:
                 verdict = command_guard.handle_key_down(
                     vk,
@@ -296,6 +304,8 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
                 if verdict is not None and verdict.action == "BLOCK":
                     total_attacks_blocked += 1
                     burst_count = 0
+                    if process_guard is not None:
+                        process_guard.note_suspicious_input("pre_enter_block")
                     try:
                         command_alert_queue.put_nowait(verdict)
                     except queue.Full:
@@ -322,6 +332,9 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
                     total_attacks_blocked += 1
                     burst_count = 0
 
+                    if process_guard is not None:
+                        process_guard.note_suspicious_input("burst_injection")
+
                     try:
                         remediation_queue.put_nowait((speed_wpm, dt_avg, total_attacks_blocked))
                     except queue.Full:
@@ -331,48 +344,41 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
 
     return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
-def check_and_kill_malicious_windows_processes():
-    """Scans Windows processes using psutil (zero child shell spawn, no self-matching)."""
-    if psutil is None:
-        return
-    suspicious_markers = (
-        "downloadstring", "iex(", "invoke-expression", "invoke-webrequest",
-        "-w hidden", "-windowstyle hidden", "-encodedcommand", "-enc ",
-        "hackypi", "ducky"
-    )
-    self_pid = os.getpid()
+def _on_rogue_process_killed(threat: ProcessThreat):
+    """Alert and dashboard dispatch when Step 3 WindowsProcessGuard neutralizes a rogue spawn."""
+    ts = time.strftime("%H:%M:%S")
+    print(f"\n[!] 🚨 [{ts}] ROGUE PROCESS / LOLBIN NEUTRALIZED! ({threat.name}, PID: {threat.pid})", flush=True)
+    if threat.parent_name:
+        print(f"    ├─ Parent    : {threat.parent_name} (PPID {threat.ppid})", flush=True)
+    if threat.target_file:
+        print(f"    ├─ Script    : {threat.target_file}", flush=True)
+    if threat.c2_remote:
+        print(f"    ├─ C2 Remote : {threat.c2_remote}", flush=True)
+    print(f"    ├─ Cmdline   : {threat.cmdline[:180]}", flush=True)
+    print(f"    └─ Reason(s) : {'; '.join(threat.reasons)}", flush=True)
     try:
-        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-            pid = proc.info.get('pid')
-            if not pid or pid == self_pid:
-                continue
-            name = (proc.info.get('name') or "").lower()
-            if not any(sh in name for sh in ("powershell", "pwsh", "wscript", "mshta")):
-                continue
-            cmdline = " ".join(proc.info.get('cmdline') or []).lower()
-            if any(marker in cmdline for marker in suspicious_markers):
-                try:
-                    psutil.Process(pid).kill()
-                    print(f"\n[!] 🚨 BADUSB ROGUE PROCESS KILLED! PID: {pid}", flush=True)
-                    send_alert_to_dashboard(f"BadUSB Rogue Process Neutralized (PID: {pid})", 2000)
-                    try:
-                        winsound.MessageBeep(winsound.MB_ICONHAND)
-                    except Exception:
-                        pass
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
+        winsound.MessageBeep(winsound.MB_ICONHAND)
     except Exception:
         pass
+    target_info = threat.c2_remote or threat.target_file or threat.name
+    send_alert_to_dashboard(
+        attack_desc=f"{'; '.join(threat.reasons[:2])}: {threat.cmdline[:120]}",
+        speed_wpm=0,
+        name=f"Rogue Process Neutralized ({threat.name})",
+        rule_id="RULE_004_ROGUE_PROCESS_SPAWN",
+        target=target_info,
+        action="PROCESS TREE TERMINATED",
+        pid=threat.pid,
+    )
 
-def process_watchdog_loop():
-    """Watches for suspicious rapid commands on Windows host"""
+
+def run_suppression_loop():
+    """Continuously closes Windows Run (#32770) during active keystroke suppression windows."""
     while True:
         try:
-            # If Run dialog is open while rapid keys were observed, kill it
             if time.time() < suppress_until:
                 neutralize_windows_run_dialog()
-            check_and_kill_malicious_windows_processes()
-            time.sleep(0.5)
+            time.sleep(0.25)
         except Exception:
             pass
 
@@ -832,6 +838,8 @@ def _show_command_guard_dialog(verdict: CommandVerdict):
         f"Reason(s)        : {'; '.join(verdict.reasons[:3]) or 'Suspicious script pattern'}",
         f"Blocked Command  : {preview}",
     ]
+    if verdict.target_file:
+        lines.insert(1, f"Script File      : {verdict.target_file}")
     if verdict.decoded_payloads:
         dec_prev = verdict.decoded_payloads[0][:180]
         lines.append(f"Decoded Base64   : {dec_prev}")
@@ -899,6 +907,8 @@ def _command_alert_worker():
             ts = time.strftime("%H:%M:%S")
             print(f"\n[!] 🚨 [{ts}] PRE-ENTER COMMAND BLOCKED ({verdict.target_window})!", flush=True)
             print(f"    ├─ Command   : {verdict.raw_command[:180]}", flush=True)
+            if verdict.target_file:
+                print(f"    ├─ File AST  : {verdict.target_file}", flush=True)
             if verdict.decoded_payloads:
                 print(f"    ├─ Decoded   : {verdict.decoded_payloads[0][:160]}", flush=True)
             print(f"    ├─ ML Prob   : {verdict.probability * 100:.1f}% ({verdict.latency_ms:.2f}ms)", flush=True)
@@ -910,12 +920,13 @@ def _command_alert_worker():
                 winsound.MessageBeep(winsound.MB_ICONHAND)
             except Exception:
                 pass
+            desc_prefix = f"Script {os.path.basename(verdict.target_file)} blocked" if verdict.target_file else "Pre-ENTER blocked"
             send_alert_to_dashboard(
-                attack_desc=f"Pre-ENTER blocked ({verdict.probability * 100:.0f}%): {verdict.raw_command[:140]}",
+                attack_desc=f"{desc_prefix} ({verdict.probability * 100:.0f}%): {verdict.raw_command[:140]}",
                 speed_wpm=0,
-                name="Pre-ENTER Malicious Command Blocked",
+                name="Pre-ENTER Malicious Command / Script Blocked",
                 rule_id="RULE_003_PRE_ENTER_COMMAND_GUARD",
-                target=verdict.target_window or "Terminal",
+                target=verdict.target_file or verdict.target_window or "Terminal",
                 action="ENTER SWALLOWED (NOT EXECUTED)",
             )
             if gui_prompts_enabled:
@@ -948,6 +959,8 @@ def _approval_prompt_worker():
 
 
 def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
+    if process_guard is not None:
+        process_guard.note_suspicious_input(f"untrusted_{desc.device_kind.lower()}")
     timestamp = time.strftime("%H:%M:%S")
     if pnp_disabled:
         mode = "PnP Device Disabled (Admin)"
@@ -986,7 +999,7 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
 def main():
-    global trust_store, trust_monitor, command_guard, gui_prompts_enabled, _main_hook_tid
+    global trust_store, trust_monitor, command_guard, process_guard, gui_prompts_enabled, _main_hook_tid
 
     parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
     parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
@@ -1024,7 +1037,14 @@ def main():
         sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
-    command_guard = PreEnterCommandGuard()
+    command_guard = PreEnterCommandGuard(enable_file_guard=True)
+    # Dedicated worker-side guard avoids shared mutable state with WH_KEYBOARD_LL hook thread
+    process_command_guard = PreEnterCommandGuard(enable_file_guard=True)
+    process_guard = WindowsProcessGuard(
+        command_guard=process_command_guard,
+        on_threat_killed=_on_rogue_process_killed,
+        poll_interval_sec=0.10,
+    )
     trust_store = TrustedDeviceStore(args.store or get_default_trust_file())
     trust_monitor = HardwareTrustMonitor(
         store=trust_store,
@@ -1037,17 +1057,18 @@ def main():
 
     print(f"""
 =============================================================================
-🛡️ SPECTRE HOST SHIELD v2.0 | USB/BT TRUST + PRE-ENTER GUARD
+🛡️ SPECTRE HOST SHIELD v2.0 | STEP 3 DEFENSE ACTIVE
 =============================================================================
 [*] Time: {time.strftime('%Y-%m-%d %H:%M:%S')} | Admin PnP Quarantine: {is_admin() and not args.no_pnp} | Mouse Rule: {args.monitor_mice}
 [*] Trust Allowlist: {trust_store.store_path}
 [*] Pre-ENTER Model: loaded={command_guard.classifier.loaded} ({len(command_guard.classifier.weights)} features)
 [*] Defense Layers:
     1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)
-    2. Pre-ENTER Command Guard (Terminal-only Base64 + Payload Classifier)
+    2. Pre-ENTER Command + Saved-Script AST Guard (Inline & Local .py/.ps1/.bat/.vbs)
     3. Keystroke Burst Guard (<30ms inter-key latency + auto-repeat filter)
-    4. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit
-    5. Authenticated Telemetry: http://localhost:5001/api/v1/event
+    4. 100ms PID-Diff Process WatchGuard (Decoded LOLBins + C2 Socket Trap)
+    5. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit
+    6. Authenticated Telemetry: http://localhost:5001/api/v1/event
 -----------------------------------------------------------------------------
 Scanning attached devices (external USB/BT devices require explicit trust)...
 """)
@@ -1055,8 +1076,9 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
     threading.Thread(target=_remediation_worker, daemon=True, name="spectre-remediation").start()
     threading.Thread(target=_command_alert_worker, daemon=True, name="spectre-cmd-alert").start()
     threading.Thread(target=_approval_prompt_worker, daemon=True, name="spectre-approval-ui").start()
-    threading.Thread(target=process_watchdog_loop, daemon=True, name="spectre-watchdog").start()
+    threading.Thread(target=run_suppression_loop, daemon=True, name="spectre-run-suppressor").start()
 
+    process_guard.start()
     trust_monitor.start()
     findings = trust_monitor.scan_initial_devices()
     for desc, status in findings:
@@ -1090,6 +1112,7 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
     except KeyboardInterrupt:
         print("\n[*] Unhooking Windows input listener...")
     finally:
+        process_guard.stop()
         trust_monitor.stop()
         if hook:
             user32.UnhookWindowsHookEx(hook)

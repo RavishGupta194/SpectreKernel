@@ -33,6 +33,19 @@ import sys
 import time
 from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 
+try:
+    from .file_capability_guard import (
+        SavedFileCapabilityGuard,
+        extract_script_targets,
+        get_foreground_cwds,
+    )
+except ImportError:
+    from file_capability_guard import (
+        SavedFileCapabilityGuard,
+        extract_script_targets,
+        get_foreground_cwds,
+    )
+
 IS_WINDOWS = sys.platform.startswith("win")
 
 
@@ -378,6 +391,7 @@ class CommandVerdict:
     robotic_timing: bool = False
     target_window: str = ""
     latency_ms: float = 0.0
+    target_file: str = ""
 
 
 def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
@@ -508,10 +522,16 @@ class PreEnterCommandGuard:
         model_path: Optional[str] = None,
         context_tracker: Optional[ForegroundContextTracker] = None,
         on_blocked_command: Optional[Callable[[CommandVerdict], None]] = None,
+        enable_file_guard: bool = True,
     ):
         self.classifier = CommandClassifier(model_path)
         self.context_tracker = context_tracker or ForegroundContextTracker()
         self.on_blocked_command = on_blocked_command
+        self.file_guard: Optional[SavedFileCapabilityGuard] = (
+            SavedFileCapabilityGuard(command_evaluator=self._evaluate_inline_line)
+            if enable_file_guard
+            else None
+        )
 
         self._buffer: List[str] = []
         self._cursor: int = 0
@@ -520,6 +540,51 @@ class PreEnterCommandGuard:
         self._last_key_ts: float = 0.0
         self._last_win_r_ts: float = 0.0
         self._allow_once_hashes: Set[str] = set()
+        self._cwd_hints: Dict[int, str] = {}
+
+    def _evaluate_inline_line(self, line: str) -> Tuple[str, float, List[str]]:
+        v = self.evaluate_command(line, check_files=False)
+        return v.action, v.probability, v.reasons
+
+    def _track_cd_command(self, hwnd: int, cmd: str) -> None:
+        m = re.match(
+            r"^\s*(?:cd|chdir|set-location|sl|pushd)\s+(?:/d\s+)?(.+?)\s*$",
+            cmd,
+            flags=re.IGNORECASE,
+        )
+        if not m:
+            return
+        raw_dir = m.group(1).strip().strip('"').strip("'")
+        if not raw_dir or raw_dir in ("-", ".."):
+            if raw_dir == ".." and hwnd in self._cwd_hints:
+                parent = os.path.dirname(self._cwd_hints[hwnd])
+                if os.path.isdir(parent):
+                    self._cwd_hints[hwnd] = parent
+            return
+        expanded = os.path.expandvars(raw_dir)
+        if not os.path.isabs(expanded):
+            base = self._cwd_hints.get(hwnd)
+            if not base:
+                live = get_foreground_cwds(hwnd)
+                base = live[0] if live else os.getcwd()
+            expanded = os.path.abspath(os.path.join(base, expanded))
+        if os.path.isdir(expanded):
+            if len(self._cwd_hints) > 32:
+                self._cwd_hints.clear()
+            self._cwd_hints[hwnd] = expanded
+
+    def _resolve_search_dirs(self, hwnd: int, cwd_candidates: Optional[List[str]]) -> List[str]:
+        dirs: List[str] = []
+        if cwd_candidates:
+            dirs.extend(cwd_candidates)
+        hint = self._cwd_hints.get(hwnd)
+        if hint and hint not in dirs:
+            dirs.append(hint)
+        if cwd_candidates is None and hwnd:
+            for d in get_foreground_cwds(hwnd):
+                if d and d not in dirs:
+                    dirs.append(d)
+        return dirs
 
     @staticmethod
     def _cmd_hash(cmd: str) -> str:
@@ -546,6 +611,9 @@ class PreEnterCommandGuard:
         win_r_macro: bool = False,
         robotic_timing: bool = False,
         target_window: str = "",
+        cwd_candidates: Optional[List[str]] = None,
+        check_files: bool = True,
+        hwnd: int = 0,
     ) -> CommandVerdict:
         t0 = time.perf_counter()
         cmd = (raw_cmd or "").strip()
@@ -594,6 +662,17 @@ class PreEnterCommandGuard:
         if robotic_timing and action == "BLOCK":
             reasons.append("Automated keystroke pacing detected")
 
+        target_file = ""
+        if action == "ALLOW" and check_files and self.file_guard is not None:
+            if extract_script_targets(cmd):
+                search_dirs = self._resolve_search_dirs(hwnd, cwd_candidates)
+                file_verdict = self.file_guard.inspect_command_files(cmd, search_dirs=search_dirs)
+                if file_verdict is not None and file_verdict.action == "BLOCK":
+                    action = "BLOCK"
+                    target_file = file_verdict.file_path
+                    prob = max(prob, file_verdict.probability)
+                    reasons = list(file_verdict.reasons)
+
         return CommandVerdict(
             action=action,
             probability=prob,
@@ -604,6 +683,7 @@ class PreEnterCommandGuard:
             robotic_timing=robotic_timing,
             target_window=target_window,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
+            target_file=target_file,
         )
 
     def handle_key_down(
@@ -615,6 +695,7 @@ class PreEnterCommandGuard:
         context_override: Optional[Tuple[int, bool, str]] = None,
         caps_override: Optional[bool] = None,
         scan_code: int = 0,
+        cwd_candidates: Optional[List[str]] = None,
     ) -> Optional[CommandVerdict]:
         """
         Processes a single WM_KEYDOWN event. Returns a blocking CommandVerdict ONLY
@@ -678,7 +759,11 @@ class PreEnterCommandGuard:
                 win_r_macro=win_r_recent,
                 robotic_timing=robotic,
                 target_window=win_label,
+                cwd_candidates=cwd_candidates,
+                hwnd=hwnd,
             )
+            if verdict.action == "ALLOW":
+                self._track_cd_command(hwnd, cmd)
             if verdict.action == "BLOCK" and self.on_blocked_command:
                 self.on_blocked_command(verdict)
             return verdict
