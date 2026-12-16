@@ -139,7 +139,7 @@ _PS_CONCAT_RE = re.compile(r"(['\"])([A-Za-z0-9_\-:.\\/]{1,16})\1\s*\+\s*(['\"])
 _CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9\-|&<>])")
 
 _STEALTH_PS_RE = re.compile(
-    r"\b(?:powershell|pwsh)(?:\.exe)?\b.*?(?:-w(?:in(?:d(?:o(?:w(?:s(?:t(?:y(?:l(?:e)?)?)?)?)?)?)?)?)?\s*(?:hidden|1\b)|-nop(?:rofile)?.*?(?:-enc?|-encodedcommand|iex|frombase64string|downloadstring|irm\b|iwr\b))",
+    r"\b(?:powershell|pwsh)(?:\.exe)?\b.*?(?:-w(?:in(?:d(?:o(?:w(?:s(?:t(?:y(?:l(?:e)?)?)?)?)?)?)?)?)?\s*(?:hidden|1\b)(?!.*?\$executioncontext\.sessionstate\.languagemode)|-nop(?:rofile)?.*?(?:\s-(?:encodedcommand|enc|ec|e)(?=\s|$)|\b(?:iex|frombase64string|downloadstring|irm|iwr)\b))",
     re.I,
 )
 _DL_SRC_RE = re.compile(
@@ -170,6 +170,7 @@ _PERSIST_RE = re.compile(
     r"(?:>>\s*~/\.bashrc\b|>>\s*\.bashrc\b|\bschtasks\s+/create\b.*(?:powershell|cmd\.exe|mshta|http)|\breg\s+add\b.*\\currentversion\\run\b)",
     re.I,
 )
+_WIN_EXPLOIT_PATH_RE = re.compile(r"(?:[a-z]:|\\)\\?\$mft(?:\\|$|\s)", re.I)
 
 
 def _try_decode_base64_blob(blob: str) -> Optional[str]:
@@ -260,6 +261,8 @@ def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str
         reasons.append("Reverse shell / socket redirect one-liner")
     if _PERSIST_RE.search(target):
         reasons.append("Persistence creation (Scheduled Task / Run key / .bashrc drop)")
+    if _WIN_EXPLOIT_PATH_RE.search(target):
+        reasons.append("Windows NTFS $MFT kernel crash exploit path")
     if decoded and (_DL_SRC_RE.search(" ".join(decoded).lower()) or _EXEC_SINK_RE.search(" ".join(decoded).lower()) or _REVSHELL_RE.search(" ".join(decoded).lower())):
         if "Base64-encoded malicious payload" not in reasons:
             reasons.append("Base64-encoded malicious payload")

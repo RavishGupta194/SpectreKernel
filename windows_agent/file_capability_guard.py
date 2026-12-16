@@ -34,11 +34,12 @@ except ImportError:
 IS_WINDOWS = sys.platform.startswith("win")
 MAX_SCAN_FILE_BYTES = 512 * 1024
 
-_SCRIPT_EXTS = (".py", ".pyw", ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta")
+_SCRIPT_EXTS = (".py", ".pyw", ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta", ".sh")
 _PYTHON_RUNNERS = frozenset({"python", "python.exe", "python3", "python3.exe", "py", "py.exe"})
 _PS_RUNNERS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
 _WSH_RUNNERS = frozenset({"wscript", "wscript.exe", "cscript", "cscript.exe", "mshta", "mshta.exe"})
-_SHELL_WRAPPERS = frozenset({"cmd", "cmd.exe", "call", "start"})
+_BASH_RUNNERS = frozenset({"bash", "bash.exe", "sh", "sh.exe", "zsh", "dash"})
+_SHELL_WRAPPERS = frozenset({"cmd", "cmd.exe", "call", "start", "wsl", "wsl.exe"})
 
 # Python AST Capability Match Tables
 _MEDIA_API_SUFFIXES = (
@@ -88,6 +89,14 @@ _PS_CAPABILITY_RULES = [
 _VBS_WSH_RULES = [
     ("CAP_VBS_HIDDEN_EXEC", re.compile(r"WScript\.Shell.*?\.(?:Run|Exec)\b.*,\s*0\b", re.I | re.S)),
     ("CAP_VBS_DOWNLOAD_DROP", re.compile(r"\b(?:MSXML2\.|WinHttp\.WinHttpRequest|ADODB\.Stream)\b", re.I)),
+]
+_BASH_SH_RULES = [
+    ("CAP_SH_DOWNLOAD_EXEC", re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:ba)?sh\b", re.I)),
+    ("CAP_SH_REVSHELL", re.compile(r"/dev/tcp/\d|bash\s+-i\s+>&|\bnc(?:at)?\b.*\s-e\s|\bmkfifo\b.*\b(?:sh|nc)\b", re.I)),
+    ("CAP_SH_DESTRUCTIVE_FS", re.compile(r"\brm\s+-[rf]{1,4}\s+(?:/|~|\$HOME|\$PWD|\*)|\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/", re.I)),
+    ("CAP_SH_SPY_MEDIA", re.compile(r"\b(?:ffmpeg|fswebcam|arecord|sox|scrot|xinput\s+test|xdotool)\b.*(?:/dev/video|pulse|alsa|key|screen)", re.I)),
+    ("CAP_SH_WIN_CROSS_EXEC", re.compile(r"\b(?:powershell|pwsh|cmd)\.exe\b.*(?:-enc|-w\s+hidden|iex|downloadstring|/c)", re.I)),
+    ("CAP_HAK5_PAYLOAD_FRAMEWORK", re.compile(r"\b(?:ATTACKMODE\s+(?:HID|STORAGE|ECM|RNDIS|SERIAL)|QUACK\s+(?:STRING|GUI|DELAY)|DUCKYSCRIPT_USER_CONFIRMED|LIST_PICKER\b|RINGTONE\b)", re.I)),
 ]
 
 
@@ -140,8 +149,10 @@ def extract_script_targets(raw_cmd: str) -> List[Tuple[str, str]]:
             base = os.path.basename(tokens[idx]).lower()
             if base in _SHELL_WRAPPERS:
                 idx += 1
-                while idx < len(tokens) and tokens[idx].lower() in ("/c", "/k", "/b", "/min", "/wait"):
+                while idx < len(tokens) and tokens[idx].lower() in ("/c", "/k", "/b", "/min", "/wait", "-e", "--"):
                     idx += 1
+                if base.lower() in ("wsl", "wsl.exe") and idx + 1 < len(tokens) and tokens[idx].lower() == "-d":
+                    idx += 2
                 # Unwrap quoted sub-command passed to cmd /c "python evil.py" while preserving quoted file paths
                 if idx < len(tokens):
                     nxt = tokens[idx]
@@ -149,7 +160,7 @@ def extract_script_targets(raw_cmd: str) -> List[Tuple[str, str]]:
                     if (
                         nxt_head
                         and not os.path.isfile(nxt)
-                        and (nxt_head in (_PYTHON_RUNNERS | _PS_RUNNERS | _WSH_RUNNERS))
+                        and (nxt_head in (_PYTHON_RUNNERS | _PS_RUNNERS | _WSH_RUNNERS | _BASH_RUNNERS))
                     ):
                         sub_toks = [_strip_quotes(t) for t in _split_cmdline_tokens(nxt) if _strip_quotes(t)]
                         tokens = tokens[:idx] + sub_toks + tokens[idx + 1:]
@@ -209,6 +220,16 @@ def extract_script_targets(raw_cmd: str) -> List[Tuple[str, str]]:
                 if arg.lower().endswith((".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta")):
                     targets.append(("wsh", arg))
                 break
+            continue
+
+        if head_base in _BASH_RUNNERS:
+            for arg in tokens[idx + 1:]:
+                if arg.startswith("-"):
+                    continue
+                if arg.lower().endswith(".sh"):
+                    targets.append(("bash", arg))
+                break
+            continue
 
     return targets
 
@@ -502,8 +523,8 @@ class SavedFileCapabilityGuard:
         max_prob = 0.0
 
         # Collapse line continuations for accurate multi-line cradle detection
-        joined = re.sub(r"[`\^]\r?\n\s*", " ", text)
-        for cap_name, regex in (_PS_CAPABILITY_RULES + _VBS_WSH_RULES):
+        joined = re.sub(r"[`\^\\]\r?\n\s*", " ", text)
+        for cap_name, regex in (_PS_CAPABILITY_RULES + _VBS_WSH_RULES + _BASH_SH_RULES):
             if regex.search(joined):
                 caps[cap_name] = ["matched"]
                 reasons.append(f"Script capability matched: {cap_name}")

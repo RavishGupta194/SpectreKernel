@@ -72,12 +72,27 @@ SCRIPT_INTERPRETER_NAMES: frozenset[str] = frozenset({
     "py",
     "bash",
     "sh",
+    "zsh",
+    "dash",
+    "wsl",
     "node",
 })
 
 MONITORED_PROCESS_NAMES: frozenset[str] = LOLBIN_PROCESS_NAMES | SCRIPT_INTERPRETER_NAMES
 
 C2_PORTS: frozenset[int] = frozenset({4444, 1337, 8888, 9001, 9090})
+
+_TRUSTED_IDE_PARENTS: frozenset[str] = frozenset({
+    "agy",
+    "antigravity ide",
+    "code",
+    "code - insiders",
+    "cursor",
+    "windsurf",
+    "devenv",
+    "pycharm64",
+    "idea64",
+})
 
 _SPECTRE_OWN_FILES: Tuple[str, ...] = (
     "spectre_badusb_shield.py",
@@ -237,20 +252,42 @@ class WindowsProcessGuard:
         if cmd_str and len(cmdline_list) > 1:
             if norm_name in LOLBIN_PROCESS_NAMES:
                 norm_parent = _norm_proc_name(parent_name)
-                verdict = self.command_guard.evaluate_command(
-                    cmd_str,
-                    win_r_macro=recent_trigger or (norm_parent == "explorer"),
-                    robotic_timing=recent_trigger,
-                    target_window=parent_name or "Spawned Process",
-                    cwd_candidates=[cwd] if cwd else [],
-                    check_files=True,
-                )
-                if verdict.action == "BLOCK":
-                    prob = max(prob, verdict.probability)
-                    target_file = verdict.target_file
-                    for r in verdict.reasons:
-                        if r not in reasons:
-                            reasons.append(r)
+                if norm_parent in _TRUSTED_IDE_PARENTS and not recent_trigger:
+                    # IDE internal host wrappers (e.g. UTF8Encoding / LanguageMode probe) must only be killed
+                    # on high-signal exploit primitives, decoded Base64 payloads, or malicious AST script files.
+                    combined, decoded = normalize_and_decode_command(cmd_str)
+                    crit = detect_critical_patterns(combined, cmd_str, decoded)
+                    if crit:
+                        prob = max(prob, 0.97)
+                        for r in crit:
+                            if r not in reasons:
+                                reasons.append(r)
+                    elif self.command_guard.file_guard is not None and extract_script_targets(cmd_str):
+                        file_res = self.command_guard.file_guard.inspect_command_files(
+                            cmd_str,
+                            search_dirs=[cwd] if cwd else [],
+                        )
+                        if file_res is not None and file_res.action == "BLOCK":
+                            prob = max(prob, file_res.probability)
+                            target_file = file_res.file_path
+                            for r in file_res.reasons:
+                                if r not in reasons:
+                                    reasons.append(r)
+                else:
+                    verdict = self.command_guard.evaluate_command(
+                        cmd_str,
+                        win_r_macro=recent_trigger or (norm_parent == "explorer"),
+                        robotic_timing=recent_trigger,
+                        target_window=parent_name or "Spawned Process",
+                        cwd_candidates=[cwd] if cwd else [],
+                        check_files=True,
+                    )
+                    if verdict.action == "BLOCK":
+                        prob = max(prob, verdict.probability)
+                        target_file = verdict.target_file
+                        for r in verdict.reasons:
+                            if r not in reasons:
+                                reasons.append(r)
             else:
                 # For Python / Node / Bash: rely on explicit critical patterns (e.g. urlopen+exec)
                 # and structural AST / script-file capability checks to keep dev workflows FP-free.
