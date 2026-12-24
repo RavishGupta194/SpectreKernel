@@ -8,8 +8,12 @@ on:
 
 jobs:
   python-verification:
-    name: Python Daemon & Security Suites
-    runs-on: ubuntu-latest
+    name: Python Security Suites (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, ubuntu-latest ]
     steps:
       - uses: actions/checkout@v4
 
@@ -26,16 +30,21 @@ jobs:
       - name: Syntax check all Python modules
         run: python -m compileall -q daemon tests windows_agent
 
-      - name: Run deterministic verification suites
+      - name: Run platform-independent & AST suites
         run: |
           python tests/test_device_trust.py
           python tests/test_payload_corpus.py
           python tests/test_step3_guards.py
+          python tests/test_phase2_static_ast.py
           python tests/run_verification_suite.py
           python tests/test_fim_tamper.py
           python tests/test_ransomware.py
           python tests/test_reverse_shell.py
           python tests/test_extreme_adversarial.py
+
+      - name: Run Windows reliability suite
+        if: matrix.os == 'windows-latest'
+        run: python tests/test_phase1_reliability.py
 
   frontend-build:
     name: Build Website & SOC Dashboard

@@ -114,7 +114,12 @@ def evaluate_pasted_payload(
             step2_findings.append({
                 "command": cmd[:180],
                 "action": verdict.action,
+                "decision": verdict.decision,
                 "probability": round(verdict.probability, 3),
+                "heuristic_risk": round(verdict.heuristic_risk, 3),
+                "ml_score": round(verdict.ml_score, 3) if verdict.ml_score is not None else None,
+                "rule_hits": verdict.rule_hits,
+                "analysis_coverage": verdict.analysis_coverage,
                 "reasons": verdict.reasons,
                 "decoded_payloads": [d[:140] for d in verdict.decoded_payloads],
             })
@@ -131,7 +136,12 @@ def evaluate_pasted_payload(
                 step2_findings.append({
                     "command": cmd[:180],
                     "action": verdict.action,
+                    "decision": verdict.decision,
                     "probability": round(verdict.probability, 3),
+                    "heuristic_risk": round(verdict.heuristic_risk, 3),
+                    "ml_score": round(verdict.ml_score, 3) if verdict.ml_score is not None else None,
+                    "rule_hits": verdict.rule_hits,
+                    "analysis_coverage": verdict.analysis_coverage,
                     "reasons": verdict.reasons,
                     "decoded_payloads": [d[:140] for d in verdict.decoded_payloads],
                 })
@@ -149,6 +159,13 @@ def evaluate_pasted_payload(
             "inferred_ext": ".py",
             "action": ast_res.action,
             "probability": round(ast_res.probability, 3),
+            "heuristic_risk": round(ast_res.heuristic_risk, 3),
+            "ml_score": ast_res.ml_score,
+            "rule_hits": ast_res.rule_hits,
+            "analysis_coverage": ast_res.analysis_coverage,
+            "analysis_completeness": getattr(ast_res, "analysis_completeness", "COMPLETE"),
+            "verified_safe": getattr(ast_res, "verified_safe", False),
+            "pre_execution_prevented": False,
             "reasons": ast_res.reasons,
             "capabilities": ast_res.capabilities,
         }
@@ -162,6 +179,13 @@ def evaluate_pasted_payload(
                 "inferred_ext": eval_ext,
                 "action": f_res.action,
                 "probability": round(f_res.probability, 3),
+                "heuristic_risk": round(f_res.heuristic_risk, 3),
+                "ml_score": f_res.ml_score,
+                "rule_hits": f_res.rule_hits,
+                "analysis_coverage": f_res.analysis_coverage,
+                "analysis_completeness": getattr(f_res, "analysis_completeness", "COMPLETE"),
+                "verified_safe": getattr(f_res, "verified_safe", False),
+                "pre_execution_prevented": False,
                 "reasons": f_res.reasons,
                 "capabilities": f_res.capabilities,
             }
@@ -252,7 +276,7 @@ def _format_report(rep: Dict[str, Any]) -> str:
     lines.extend([
         "",
         f"[Step 3 File/Proc]   Verdict = {s3['verdict']} (Simulated as *{fa.get('inferred_ext', '.ps1')})",
-        f"  - File AST/Caps  : {fa.get('action')} | Reasons={'; '.join(fa.get('reasons') or ['None'])}",
+        f"  - Static Scan    : {fa.get('action')} | Coverage={fa.get('analysis_coverage', 'N/A')} | Reasons={'; '.join(fa.get('reasons') or ['None'])}",
     ])
     for ph in s3["process_hits"]:
         lines.append(f"  - Process Guard  : WOULD KILL {ph['process']} ({ph['probability']*100:.0f}%) -> {'; '.join(ph['reasons'])}")

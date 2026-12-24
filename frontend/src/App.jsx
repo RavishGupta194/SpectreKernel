@@ -23,6 +23,8 @@ export default function App() {
   const [payload, setPayload] = useState({
     hardware_uuid: 'HW-FINGERPRINT-PENDING',
     hostname: 'LOCALHOST',
+    ebpf_active: false,
+    last_latency_us: null,
     telemetry: [],
     total_events: 0,
     total_threats: 0,
@@ -30,6 +32,9 @@ export default function App() {
     soar_reports: [],
     active_rules: []
   });
+  const [daemonOnline, setDaemonOnline] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [nodeToken, setNodeToken] = useState(() => sessionStorage.getItem('spectre_node_token') || '');
 
   const [selectedLog, setSelectedLog] = useState(null);
   const [isPaused, setIsPaused] = useState(false);
@@ -73,7 +78,7 @@ export default function App() {
           message: data.message
         });
         localStorage.setItem('spectre_license_key', data.license_key);
-        if (key.includes('ADMIN') || key === 'SPECTRE-ADMIN-MASTER-KEY-2026') {
+        if (data.role === 'fleet_admin' || key.includes('ADMIN')) {
           setIsAdmin(true);
         }
         setShowLicenseModal(false);
@@ -99,13 +104,26 @@ export default function App() {
     const fetchEnterpriseData = async () => {
       if (isPaused) return;
       try {
-        const res = await fetch('http://localhost:5001/events');
+        const headers = { Accept: 'application/json' };
+        if (nodeToken.trim()) {
+          headers['X-Spectre-Token'] = nodeToken.trim();
+        }
+        const res = await fetch('http://127.0.0.1:5001/events', { headers });
+        if (res.status === 401) {
+          setDaemonOnline(true);
+          setAuthRequired(true);
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           if (data) {
+            setDaemonOnline(true);
+            setAuthRequired(false);
             setPayload({
               hardware_uuid: data.hardware_uuid || 'HW-FINGERPRINT-PENDING',
               hostname: data.hostname || 'LOCALHOST',
+              ebpf_active: Boolean(data.ebpf_active),
+              last_latency_us: data.last_latency_us ?? null,
               telemetry: data.telemetry || [],
               total_events: data.total_events || (data.telemetry ? data.telemetry.length : 0),
               total_threats: data.total_threats !== undefined ? data.total_threats : (data.telemetry ? data.telemetry.filter(t => t.is_suspicious).length : 0),
@@ -116,13 +134,14 @@ export default function App() {
           }
         }
       } catch (err) {
-        // Daemon initializing...
+        setDaemonOnline(false);
       }
     };
 
-    const interval = setInterval(fetchEnterpriseData, 1000);
+    fetchEnterpriseData();
+    const interval = setInterval(fetchEnterpriseData, 1500);
     return () => clearInterval(interval);
-  }, [isPaused]);
+  }, [isPaused, nodeToken]);
 
   // Keep selected log updated or default to latest threat if none selected
   useEffect(() => {
@@ -189,11 +208,29 @@ export default function App() {
 
               <div>
                 <label className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider block mb-1.5">
-                  License API Key
+                  Daemon Auth Token (logs/node_auth.token)
+                </label>
+                <input
+                  type="password"
+                  placeholder="Paste 64-char X-Spectre-Token"
+                  value={nodeToken}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setNodeToken(v);
+                    if (v.trim()) {
+                      sessionStorage.setItem('spectre_node_token', v.trim());
+                    } else {
+                      sessionStorage.removeItem('spectre_node_token');
+                    }
+                  }}
+                  className="w-full bg-[#0c0e14] border border-zinc-700/80 focus:border-zinc-500 rounded-lg px-3 py-2 text-xs font-mono text-zinc-200 outline-none transition-colors mb-3"
+                />
+                <label className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider block mb-1.5">
+                  Fleet Enrollment Key
                 </label>
                 <input
                   type="text"
-                  placeholder="SPECTRE-PRO-KEY-2026-X98A"
+                  placeholder="SPECTRE-NODE-ENROLL-..."
                   value={inputKey}
                   onChange={(e) => setInputKey(e.target.value)}
                   className="w-full bg-[#0c0e14] border border-zinc-700/80 focus:border-zinc-500 rounded-lg px-3 py-2 text-xs font-mono text-zinc-200 outline-none transition-colors"
@@ -209,19 +246,7 @@ export default function App() {
                   disabled={isVerifying}
                   className="flex-1 bg-zinc-100 hover:bg-white text-zinc-900 font-semibold py-2 px-3 rounded-lg text-xs transition-colors flex items-center justify-center gap-2"
                 >
-                  {isVerifying ? 'Verifying...' : 'Verify License'}
-                </button>
-                <button
-                  onClick={() => handleVerifyKey('SPECTRE-PRO-KEY-2026-X98A')}
-                  className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-mono text-[11px] py-2 px-3 rounded-lg border border-zinc-700 transition-colors"
-                >
-                  Demo Key
-                </button>
-                <button
-                  onClick={() => handleVerifyKey('SPECTRE-ADMIN-MASTER-KEY-2026')}
-                  className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-mono text-[11px] py-2 px-3 rounded-lg border border-zinc-700 transition-colors"
-                >
-                  Admin Key
+                  {isVerifying ? 'Verifying...' : 'Verify Node Key'}
                 </button>
               </div>
             </div>
@@ -255,9 +280,25 @@ export default function App() {
             </div>
 
             <div className="hidden lg:flex items-center gap-2 pl-3 border-l border-zinc-800">
-              <div className="flex items-center gap-1.5 bg-emerald-950/40 border border-emerald-800/50 text-emerald-400 text-[11px] font-mono px-2.5 py-1 rounded-md">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span>eBPF Ring-0 Active</span>
+              <div className={`flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-md border ${
+                !daemonOnline
+                  ? 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                  : authRequired
+                    ? 'bg-amber-950/40 border-amber-800/50 text-amber-300'
+                    : 'bg-emerald-950/40 border-emerald-800/50 text-emerald-400'
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${
+                  !daemonOnline ? 'bg-zinc-500' : authRequired ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'
+                }`}></span>
+                <span>
+                  {!daemonOnline
+                    ? 'Daemon Offline'
+                    : authRequired
+                      ? 'Token Required (401)'
+                      : payload.ebpf_active
+                        ? 'eBPF Probes Active'
+                        : 'Userspace Guard Mode'}
+                </span>
               </div>
             </div>
           </div>
@@ -404,11 +445,11 @@ export default function App() {
           {/* Card 3 */}
           <div className="bg-[#10131c] border border-zinc-800/90 rounded-lg p-3.5 flex items-center justify-between">
             <div>
-              <p className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider">FIM Cryptographic Lock</p>
+              <p className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider">FIM Watch Status</p>
               <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                <p className="text-sm font-semibold font-mono text-emerald-400">
-                  SHA-256 Enforced
+                <span className={`w-1.5 h-1.5 rounded-full ${daemonOnline && !authRequired ? 'bg-emerald-400' : 'bg-zinc-500'}`}></span>
+                <p className={`text-sm font-semibold font-mono ${daemonOnline && !authRequired ? 'text-emerald-400' : 'text-zinc-400'}`}>
+                  {daemonOnline && !authRequired ? 'Polling / Vault Active' : 'Not Measured'}
                 </p>
               </div>
             </div>
@@ -420,11 +461,15 @@ export default function App() {
           {/* Card 4 */}
           <div className="bg-[#10131c] border border-zinc-800/90 rounded-lg p-3.5 flex items-center justify-between">
             <div>
-              <p className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider">Engine Dispatch</p>
+              <p className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider">Measured Latency</p>
               <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                <span className={`w-1.5 h-1.5 rounded-full ${daemonOnline && !authRequired ? 'bg-emerald-400' : 'bg-zinc-500'}`}></span>
                 <p className="text-sm font-semibold font-mono text-zinc-200">
-                  Online · &lt; 15 µs
+                  {daemonOnline && !authRequired
+                    ? (payload.last_latency_us !== null && payload.last_latency_us !== undefined
+                        ? `${payload.last_latency_us} µs`
+                        : 'Not Measured')
+                    : 'Daemon Offline'}
                 </p>
               </div>
             </div>
@@ -713,7 +758,7 @@ export default function App() {
                   </h2>
                 </div>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  2-second SHA-256 baseline hashing with zero-latency atomic auto-rollback upon unauthorized mutation.
+                  Periodic SHA-256 polling with baseline vault restoration upon unauthorized file modification.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -841,8 +886,10 @@ export default function App() {
                   </div>
 
                   <div className="mt-4 pt-3 border-t border-zinc-800/80 text-[10px] text-zinc-500 flex items-center justify-between">
-                    <span>Enforcement: eBPF Ring-0</span>
-                    <span className="text-emerald-400 font-semibold">Active</span>
+                    <span>{payload.ebpf_active ? 'Enforcement: eBPF + Userspace' : 'Enforcement: Userspace WatchGuard'}</span>
+                    <span className={daemonOnline ? 'text-emerald-400 font-semibold' : 'text-zinc-500'}>
+                      {daemonOnline ? 'Loaded' : 'Offline'}
+                    </span>
                   </div>
                 </div>
               ))}

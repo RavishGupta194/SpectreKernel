@@ -22,6 +22,8 @@ sys.path.insert(0, WIN_AGENT_DIR)
 
 from command_guard import PreEnterCommandGuard
 from file_capability_guard import (
+    COMPLETENESS_DEFERRED,
+    PowerShellAstWorker,
     SavedFileCapabilityGuard,
     analyze_python_ast,
     extract_script_targets,
@@ -85,6 +87,9 @@ def run_tests() -> bool:
     # ------------------------------------------------------------------
     # 1. Python AST Capability Scanning (arbitrary random filenames)
     # ------------------------------------------------------------------
+    passed_checks = 0
+    skipped_checks = 0
+    has_ps_exe = PowerShellAstWorker._find_ps_exe() is not None
     with tempfile.TemporaryDirectory() as tmpdir:
         cam_spy = os.path.join(tmpdir, "totally_benign_update.py")
         with open(cam_spy, "w", encoding="utf-8") as f:
@@ -275,7 +280,15 @@ def run_tests() -> bool:
         ps_ok = os.path.join(tmpdir, "clean_check.ps1")
         with open(ps_ok, "w", encoding="utf-8") as f:
             f.write("Get-Process | Select-Object -First 5 Name\n")
-        assert fguard.inspect_file(ps_ok).action == "ALLOW", "Benign PS1 false positive"
+        ps_ok_res = fguard.inspect_file(ps_ok)
+        if has_ps_exe:
+            assert ps_ok_res.action == "ALLOW", f"Benign PS1 false positive: {ps_ok_res}"
+        else:
+            assert ps_ok_res.action == "WARN" and ps_ok_res.analysis_completeness == COMPLETENESS_DEFERRED, (
+                f"Expected DEFERRED WARN without PowerShell on non-Windows: {ps_ok_res}"
+            )
+            skipped_checks += 1
+            print("[SKIP] clean_check.ps1 ALLOW check skipped without PowerShell (verified DEFERRED/WARN)")
 
         ps_split = os.path.join(tmpdir, "split_cradle.ps1")
         with open(ps_split, "w", encoding="utf-8") as f:
@@ -623,9 +636,18 @@ def run_tests() -> bool:
 
     harden_ps1 = os.path.join(REPO_ROOT, "scripts", "harden_windows.ps1")
     assert os.path.isfile(harden_ps1), "scripts/harden_windows.ps1 is missing"
-    assert fguard.inspect_file(harden_ps1).action == "ALLOW", (
-        f"False positive on scripts/harden_windows.ps1: {fguard.inspect_file(harden_ps1)}"
-    )
+    harden_res = fguard.inspect_file(harden_ps1)
+    if has_ps_exe:
+        assert harden_res.action == "ALLOW", (
+            f"False positive on scripts/harden_windows.ps1: {harden_res}"
+        )
+    else:
+        assert harden_res.action == "WARN" and harden_res.analysis_completeness == COMPLETENESS_DEFERRED, (
+            f"Expected DEFERRED WARN without PowerShell on non-Windows: {harden_res}"
+        )
+        skipped_checks += 1
+        print("[SKIP] scripts/harden_windows.ps1 ALLOW check skipped without PowerShell (verified DEFERRED/WARN)")
+
     if sys.platform == "win32":
         ps_res = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harden_ps1, "-Status"],
@@ -636,10 +658,15 @@ def run_tests() -> bool:
         assert ps_res.returncode == 0, f"harden_windows.ps1 -Status failed: {ps_res.stderr or ps_res.stdout}"
         assert "Windows OS Hardening Status" in ps_res.stdout
         print("[PASS] Windows OS Hardening Script (-Status) executed cleanly (exit 0)")
+        passed_checks += 3
     else:
-        print("[INFO] Non-Windows OS detected: scripts/harden_windows.ps1 file presence verified")
+        skipped_checks += 1
+        print("[SKIP] Non-Windows OS detected: scripts/harden_windows.ps1 -Status skipped (file presence verified)")
+        passed_checks += 2
 
-    print("\nALL STEP 3 DETERMINISTIC TESTS PASSED.")
+    total_checks = passed_checks + skipped_checks
+    print(f"\nSUMMARY: {total_checks} run: {passed_checks} pass / {skipped_checks} skip / 0 fail")
+    print("ALL STEP 3 DETERMINISTIC TESTS COMPLETE.")
     return True
 
 

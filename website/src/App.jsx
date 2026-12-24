@@ -349,13 +349,18 @@ export default function App() {
   const [generatedKey, setGeneratedKey] = useState(null);
   const [copiedAttackCmd, setCopiedAttackCmd] = useState(null);
 
-  // 🌐 Live eBPF Backend Telemetry State (Zero Mock Policy)
+  // 🌐 Live Daemon Telemetry State
   const [engineConnected, setEngineConnected] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [nodeToken, setNodeToken] = useState(() => sessionStorage.getItem('spectre_node_token') || '');
+  const [enrollStatus, setEnrollStatus] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [telemetrySubTab, setTelemetrySubTab] = useState('all'); // 'all', 'threats', 'fim', 'soar', 'rules'
   const [telemetryData, setTelemetryData] = useState({
     hardware_uuid: 'SEARCHING...',
     hostname: 'LOCALHOST',
+    ebpf_active: false,
+    last_latency_us: null,
     telemetry: [],
     total_events: 0,
     total_threats: 0,
@@ -367,15 +372,25 @@ export default function App() {
   const fetchTelemetry = async (manual = false) => {
     if (manual) setIsRefreshing(true);
     try {
-      const res = await fetch('http://127.0.0.1:5001/api/v1/telemetry', {
-        headers: { 'Accept': 'application/json' }
-      });
+      const headers = { 'Accept': 'application/json' };
+      if (nodeToken.trim()) {
+        headers['X-Spectre-Token'] = nodeToken.trim();
+      }
+      const res = await fetch('http://127.0.0.1:5001/api/v1/telemetry', { headers });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        setEngineConnected(false);
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (data) {
+          setAuthRequired(false);
           setTelemetryData({
             hardware_uuid: data.hardware_uuid || 'SPECTRE-HW-ACTIVE',
-            hostname: data.hostname || 'LINUX-NODE',
+            hostname: data.hostname || 'LOCALHOST',
+            ebpf_active: Boolean(data.ebpf_active),
+            last_latency_us: data.last_latency_us ?? null,
             telemetry: Array.isArray(data.telemetry) ? data.telemetry : [],
             total_events: data.total_events ?? (data.telemetry ? data.telemetry.length : 0),
             total_threats: data.total_threats ?? 0,
@@ -389,6 +404,7 @@ export default function App() {
         setEngineConnected(false);
       }
     } catch (err) {
+      setAuthRequired(false);
       setEngineConnected(false);
     } finally {
       if (manual) setTimeout(() => setIsRefreshing(false), 300);
@@ -399,7 +415,7 @@ export default function App() {
     fetchTelemetry();
     const interval = setInterval(() => fetchTelemetry(false), 2500);
     return () => clearInterval(interval);
-  }, []);
+  }, [nodeToken]);
 
   // Genuine Installer Customization & FAQ State
   const [installMode, setInstallMode] = useState('enforce');
@@ -440,10 +456,31 @@ export default function App() {
     setTimeout(() => setCopiedCmd(false), 3000);
   };
 
-  const handleGenerateKey = () => {
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const key = `SPECTRE-NODE-ENROLL-${randomSuffix}`;
-    setGeneratedKey(key);
+  const handleGenerateKey = async () => {
+    if (!nodeToken.trim()) {
+      setEnrollStatus('Daemon X-Spectre-Token required to enroll a node via /api/v1/node/enroll.');
+      return;
+    }
+    setEnrollStatus('Requesting enrollment key from local daemon...');
+    try {
+      const res = await fetch('http://127.0.0.1:5001/api/v1/node/enroll', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Spectre-Token': nodeToken.trim()
+        },
+        body: JSON.stringify({ tier: 'Local Endpoint Sensor', lease_days: 30 })
+      });
+      const data = await res.json();
+      if (res.ok && data.node_enrollment_key) {
+        setGeneratedKey(data.node_enrollment_key);
+        setEnrollStatus(data.message || 'Node enrolled on backend.');
+      } else {
+        setEnrollStatus(data.message || `Enrollment rejected (HTTP ${res.status}).`);
+      }
+    } catch (err) {
+      setEnrollStatus('Cannot reach local daemon at 127.0.0.1:5001.');
+    }
   };
 
   const handleCopyKey = () => {
@@ -629,24 +666,34 @@ export default function App() {
             ? 'bg-slate-900/60 backdrop-blur-md border-slate-800 text-white'
             : 'bg-white/60 backdrop-blur-md border-slate-200 text-slate-900'
           }`}>
-          <div className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
-          <span className="text-cyan-600 font-extrabold">[ TELEMETRY ENGINE ONLINE ]</span>
+          <div className={`w-2 h-2 rounded-full ${engineConnected ? 'bg-emerald-500 animate-ping' : authRequired ? 'bg-amber-500' : 'bg-slate-400'}`} />
+          <span className="text-cyan-600 font-extrabold">
+            {engineConnected
+              ? '[ DAEMON CONNECTED ]'
+              : authRequired
+                ? '[ AUTH TOKEN REQUIRED ]'
+                : '[ DAEMON OFFLINE ]'}
+          </span>
           <span className="text-slate-400">|</span>
-          <span className={darkMode ? 'text-slate-300' : 'text-slate-600'}>eBPF Probe: Active</span>
+          <span className={darkMode ? 'text-slate-300' : 'text-slate-600'}>
+            {engineConnected
+              ? (telemetryData.ebpf_active ? 'Linux eBPF Tracepoints: Active' : 'Userspace Guard Mode')
+              : 'Sensor Status: Standby'}
+          </span>
         </div>
 
         <h1 className={`animate-eye-zoom-2 text-4xl sm:text-6xl font-black tracking-tight max-w-4xl mx-auto leading-[1.12] ${darkMode ? 'text-white' : 'text-slate-950'
           }`}>
-          Kernel-Level Security. <br className="hidden sm:inline" />
+          Hybrid Endpoint Defense. <br className="hidden sm:inline" />
           <span className="text-transparent bg-clip-text bg-gradient-to-r from-cyan-600 via-indigo-600 to-purple-600">
-            Microsecond Precision.
+            Evidence-Based Detection.
           </span>
         </h1>
 
         <p className={`animate-eye-zoom-3 text-base sm:text-lg max-w-2xl mx-auto leading-relaxed font-semibold ${darkMode ? 'text-slate-300' : 'text-slate-700'
           }`}>
-          SpectreKernel hooks into Linux kernel system call boundaries (<code className={`font-mono font-bold px-2 py-0.5 rounded border ${darkMode ? 'bg-cyan-950 text-cyan-300 border-cyan-800' : 'bg-cyan-100 text-slate-950 border-cyan-300'
-            }`}>sys_enter_execve</code>) to block zero-day ransomware bursts, reverse shells, and hardware BadUSB attacks in microseconds.
+          SpectreKernel combines Windows user-mode HID/command guards (Raw Input &amp; <code className={`font-mono font-bold px-2 py-0.5 rounded border ${darkMode ? 'bg-cyan-950 text-cyan-300 border-cyan-800' : 'bg-cyan-100 text-slate-950 border-cyan-300'
+            }`}>WH_KEYBOARD_LL</code>) with asynchronous Linux eBPF tracepoints.
         </p>
 
         {/* True Connected 3D Mechanical Keycaps (Locked 3D Geometry + Tactile Switch Audio) */}
@@ -758,6 +805,9 @@ export default function App() {
           </div>
 
           {/* Key Output Render */}
+          {enrollStatus && (
+            <p className={`text-xs font-mono ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>{enrollStatus}</p>
+          )}
           {generatedKey && (
             <div className={`p-4 rounded-2xl border flex items-center justify-between gap-4 text-sm animate-fade-in shadow-inner ${darkMode
                 ? 'bg-slate-950/60 border-slate-800'
@@ -797,7 +847,7 @@ export default function App() {
               Unified eBPF Security Architecture
             </h2>
             <p className={`text-xs sm:text-sm md:text-base font-bold max-w-none whitespace-nowrap ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
-              From Ring-0 Linux system call hooks to Shannon Entropy Math — Orchestrated in microsecond speed.
+              Linux Tracepoints, Entropy Heuristics &amp; Windows User-Mode BadUSB Protection.
             </p>
           </div>
 
@@ -1113,9 +1163,9 @@ export default function App() {
             <div className="text-[11px] font-mono font-bold text-cyan-700 bg-cyan-50/80 px-2 py-0.5 rounded border border-cyan-200 inline-block">
               [ FEATURE_01 // SYS_EXECVE ]
             </div>
-            <h3 className={`text-base font-bold ${darkMode ? 'text-white' : 'text-slate-950'}`}>Ring 0 Interception</h3>
+            <h3 className={`text-base font-bold ${darkMode ? 'text-white' : 'text-slate-950'}`}>Linux Kernel Telemetry</h3>
             <p className={`text-xs leading-relaxed font-semibold ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
-              Hooks directly into system call boundaries to analyze execution before processes start.
+              Observes Linux syscalls asynchronously via eBPF tracepoints and enforces responses from userspace.
             </p>
           </div>
 
@@ -1410,9 +1460,25 @@ export default function App() {
                     <p className={`text-xs leading-relaxed ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
                       <strong>Zero Mock Policy:</strong> No artificial dummy logs are injected. To view live Ring 0 telemetry, start the engine:
                     </p>
-                    <div className="p-3 rounded-xl bg-slate-950 text-cyan-300 font-mono text-[11px] border border-slate-800">
-                      <code>sudo python3 daemon/spectre_engine.py</code>
-                      <span className="block text-slate-500 mt-1"># Or double-click start_spectre.bat on Windows to launch daemon + web UI simultaneously</span>
+                    <div className="p-3 rounded-xl bg-slate-950 text-cyan-300 font-mono text-[11px] border border-slate-800 space-y-2">
+                      <code>python daemon/spectre_engine.py  # (or sudo python3 on Linux)</code>
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                        <input
+                          type="password"
+                          placeholder="Paste X-Spectre-Token from logs/node_auth.token"
+                          value={nodeToken}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setNodeToken(v);
+                            if (v.trim()) {
+                              sessionStorage.setItem('spectre_node_token', v.trim());
+                            } else {
+                              sessionStorage.removeItem('spectre_node_token');
+                            }
+                          }}
+                          className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-slate-200 outline-none"
+                        />
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1494,11 +1560,9 @@ export default function App() {
                               H(X): {ev.entropy.toFixed(3)}
                             </span>
                           )}
-                          {ev.latency_us !== undefined && ev.latency_us > 0 && (
-                            <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
-                              ⚡ {ev.latency_us}µs
-                            </span>
-                          )}
+                          <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
+                            {ev.latency_us != null && ev.latency_us >= 0 ? `Measured: ${ev.latency_us}µs` : 'Not Measured'}
+                          </span>
                           <span className={`px-2 py-0.5 rounded-md font-bold ${ev.action.includes('SIGKILL') || ev.action.includes('NEUTRALIZED')
                               ? 'bg-rose-600 text-white'
                               : 'bg-emerald-600/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
@@ -1512,9 +1576,9 @@ export default function App() {
                       <div className="mt-1.5 text-[11px] text-slate-500 flex flex-wrap items-center gap-3">
                         {ev.filename && <span>Target: <code className="text-slate-400">{ev.filename}</code></span>}
                         {ev.threat_desc && <span className="text-rose-500 font-semibold">• {ev.threat_desc}</span>}
-                        {ev.latency_us !== undefined && ev.latency_us > 0 && (
-                          <span className="text-cyan-500 font-mono text-[10px]">• Kernel-to-Userspace Delta: {ev.latency_us}µs</span>
-                        )}
+                        <span className="text-cyan-500 font-mono text-[10px]">
+                          • Latency: {ev.latency_us != null && ev.latency_us >= 0 ? `${ev.latency_us}µs` : 'Not Measured'}
+                        </span>
                       </div>
                     </div>
                   ))
@@ -1833,11 +1897,11 @@ export default function App() {
             <div>
               <h2 className={`text-xl font-black ${darkMode ? 'text-white' : 'text-slate-950'}`}>Universal BadUSB Hardware Mitigation</h2>
               <p className={`text-xs font-semibold mt-0.5 ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                Neutralizes malicious hardware devices in microsecond scale.
+                User-mode HID allowlisting, Pre-ENTER command filtering, and process monitoring.
               </p>
             </div>
-            <span className="text-xs font-mono font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 px-3 py-1 rounded-full">
-              STATUS: 100% ARMED
+            <span className="text-xs font-mono font-bold text-slate-800 bg-slate-100 border border-slate-300 px-3 py-1 rounded-full">
+              {engineConnected ? 'STATUS: DAEMON CONNECTED' : 'STATUS: USER-MODE GUARD'}
             </span>
           </div>
 

@@ -182,6 +182,41 @@ def extract_usb_parent_id(parent_chain: List[str] | Tuple[str, ...]) -> Optional
     return None
 
 
+def get_usb_composite_root(desc: DeviceDescriptor) -> Optional[str]:
+    """
+    Returns the physical composite USB parent container shared across interfaces
+    of a single dongle (e.g. MI_00 KEYBOARD + MI_01 MOUSE under USB\\VID_X&PID_Y\\INSTANCE).
+    Requires a specific USB parent instance node; never groups purely by VID:PID so
+    two independent dongles of the same model remain isolated.
+    """
+    if desc.parent_chain:
+        non_hub_usb = [
+            node.upper()
+            for node in desc.parent_chain
+            if node
+            and node.upper().startswith("USB\\")
+            and not node.upper().startswith("USB\\ROOT_HUB")
+            and node.count("\\") >= 2
+        ]
+        for node in reversed(non_hub_usb):
+            if "&MI_" not in node:
+                return node
+        if len(non_hub_usb) == 1:
+            parts = non_hub_usb[0].rsplit("\\", 1)
+            stripped_dev = re.sub(r"&MI_[0-9A-F]{2}(?=(?:&|$))", "", parts[0])
+            if stripped_dev != parts[0]:
+                return f"{stripped_dev}\\{parts[1]}"
+    if desc.usb_parent_id:
+        up = desc.usb_parent_id.upper()
+        if up.count("\\") >= 2 and not up.startswith("USB\\ROOT_HUB"):
+            if "&MI_" in up:
+                parts = up.rsplit("\\", 1)
+                stripped_dev = re.sub(r"&MI_[0-9A-F]{2}(?=(?:&|$))", "", parts[0])
+                return f"{stripped_dev}\\{parts[1]}"
+            return up
+    return None
+
+
 def extract_bt_identity(parent_chain: List[str] | Tuple[str, ...]) -> Optional[str]:
     """
     Extracts a stable Bluetooth device identity (MAC/device node) so BT keyboards
@@ -771,6 +806,7 @@ class HardwareTrustMonitor:
         on_wake_or_unlock: Optional[Callable[[str], None]] = None,
         auto_pnp_disable: bool = True,
         monitor_mice: bool = False,
+        composite_coalesce_sec: float = 0.08,
     ):
         self.store = store or TrustedDeviceStore()
         self.on_untrusted_device = on_untrusted_device
@@ -778,6 +814,7 @@ class HardwareTrustMonitor:
         self.on_wake_or_unlock = on_wake_or_unlock
         self.auto_pnp_disable = auto_pnp_disable
         self.monitor_mice = monitor_mice
+        self.composite_coalesce_sec = max(0.0, float(composite_coalesce_sec))
 
         self._lock = threading.Lock()
         self.trusted_handles: Set[int] = set()
@@ -787,6 +824,8 @@ class HardwareTrustMonitor:
         self.known_pnp_present_blocked: Set[str] = set()
         self._pnp_tracked_descriptors: Dict[str, DeviceDescriptor] = {}
         self._prompted_instances: Set[str] = set()
+        self._prompted_composite_keys: Set[str] = set()
+        self._composite_peers: Dict[str, Dict[str, DeviceDescriptor]] = {}
         self._session_allowed: Set[str] = set()
         self._pnp_quarantined: Set[str] = set()
 
@@ -827,6 +866,15 @@ class HardwareTrustMonitor:
             )
         return False
 
+    def get_composite_siblings(self, desc: DeviceDescriptor) -> List[DeviceDescriptor]:
+        comp_key = get_usb_composite_root(desc)
+        if not comp_key:
+            return [desc]
+        with self._lock:
+            peers = dict(self._composite_peers.get(comp_key) or {})
+        peers.setdefault(desc.instance_id.upper(), desc)
+        return sorted(peers.values(), key=lambda d: (0 if d.device_kind == "KEYBOARD" else 1, d.instance_id))
+
     def scan_initial_devices(self) -> List[Tuple[DeviceDescriptor, str]]:
         """
         Audits all currently attached keyboards (plus mice when monitor_mice=True)
@@ -852,7 +900,8 @@ class HardwareTrustMonitor:
                 self._handle_untrusted_found(desc, status)
 
         for net_desc in enumerate_usb_network_adapters():
-            self.known_net_ids.add(net_desc.instance_id)
+            with self._lock:
+                self.known_net_ids.add(net_desc.instance_id)
             status = self._effective_status(net_desc)
             findings.append((net_desc, status))
             if status in ("UNTRUSTED", "BLOCKED"):
@@ -861,17 +910,48 @@ class HardwareTrustMonitor:
         self._check_pnp_disabled_replugs()
         return findings
 
+    def _cleanup_composite_if_gone_locked(self, desc: DeviceDescriptor) -> None:
+        comp_key = get_usb_composite_root(desc)
+        if not comp_key:
+            return
+        peers = self._composite_peers.get(comp_key)
+        if peers:
+            peers.pop(desc.instance_id.upper(), None)
+        still_present = any(
+            get_usb_composite_root(m) == comp_key
+            for m in self.handle_map.values()
+        ) or any(
+            (inst in self._composite_peers.get(comp_key, {}))
+            and (inst in self.known_pnp_present_blocked or inst in self._prompted_instances)
+            for inst in list(self._composite_peers.get(comp_key, {}).keys())
+        )
+        if not still_present:
+            self._prompted_composite_keys.discard(comp_key)
+            if not peers:
+                self._composite_peers.pop(comp_key, None)
+
     def _handle_untrusted_found(self, desc: DeviceDescriptor, status: str, pre_disabled: bool = False) -> None:
-        should_notify = False
         inst_key = desc.instance_id.upper()
+        comp_key = get_usb_composite_root(desc)
+        should_quarantine = False
+        should_notify_group = False
+
         with self._lock:
             if desc.device_kind != "USB_NET":
                 self._pnp_tracked_descriptors[inst_key] = desc
+            if comp_key and desc.device_kind != "USB_NET":
+                self._composite_peers.setdefault(comp_key, {})[inst_key] = desc
             if desc.instance_id not in self._prompted_instances and inst_key not in self._prompted_instances:
                 self._prompted_instances.add(desc.instance_id)
-                should_notify = True
+                should_quarantine = True
+                if comp_key and desc.device_kind != "USB_NET":
+                    if comp_key not in self._prompted_composite_keys:
+                        self._prompted_composite_keys.add(comp_key)
+                        should_notify_group = True
+                else:
+                    should_notify_group = True
 
-        if not should_notify:
+        if not should_quarantine:
             return
 
         def _quarantine_and_notify():
@@ -895,8 +975,29 @@ class HardwareTrustMonitor:
                 else:
                     with self._lock:
                         self._pnp_quarantined.discard(desc.instance_id)
-            if self.on_untrusted_device:
-                self.on_untrusted_device(desc, status, pnp_disabled)
+
+            if not should_notify_group or not self.on_untrusted_device:
+                return
+
+            primary_desc = desc
+            primary_status = status
+            any_pnp_disabled = pnp_disabled
+            if comp_key and desc.device_kind != "USB_NET":
+                if self.composite_coalesce_sec > 0.0:
+                    time.sleep(self.composite_coalesce_sec)
+                with self._lock:
+                    peers = list((self._composite_peers.get(comp_key) or {}).values())
+                    pnp_set = set(self.known_pnp_present_blocked) | {x.upper() for x in self._pnp_quarantined}
+                if peers:
+                    # Prefer KEYBOARD over MOUSE when both interfaces come from one composite dongle
+                    peers.sort(key=lambda d: (0 if d.device_kind == "KEYBOARD" else 1, d.instance_id))
+                    primary_desc = peers[0]
+                    primary_status = self._effective_status(primary_desc)
+                    any_pnp_disabled = any_pnp_disabled or any(
+                        p.instance_id.upper() in pnp_set for p in peers
+                    )
+
+            self.on_untrusted_device(primary_desc, primary_status, any_pnp_disabled)
 
         # Execute pnputil off the Win32 WndProc thread while WH_KEYBOARD_LL lock is already active
         threading.Thread(target=_quarantine_and_notify, daemon=True, name="spectre-pnp-quarantine").start()
@@ -908,7 +1009,38 @@ class HardwareTrustMonitor:
         persist: bool,
         prompt_uac: bool = False,
     ) -> Tuple[bool, str]:
-        """Applies user Allow/Block choice from mouse-clickable approval prompt."""
+        """Applies user Allow/Block choice from mouse-clickable approval prompt across composite peers."""
+        targets: List[DeviceDescriptor] = [desc]
+        comp_key = get_usb_composite_root(desc)
+        if comp_key and desc.device_kind != "USB_NET":
+            seen_ids = {desc.instance_id.upper()}
+            for peer in self.get_composite_siblings(desc):
+                pid_key = peer.instance_id.upper()
+                if pid_key not in seen_ids:
+                    targets.append(peer)
+                    seen_ids.add(pid_key)
+
+        results: List[Tuple[bool, str]] = []
+        for idx_t, target_desc in enumerate(targets):
+            ok, msg = self._apply_single_decision(
+                target_desc,
+                allow=allow,
+                persist=persist,
+                prompt_uac=(prompt_uac and idx_t == 0),
+            )
+            results.append((ok, msg))
+        all_ok = all(ok for ok, _ in results)
+        first_msg = next((msg for ok, msg in results if not ok and msg), results[0][1])
+        return all_ok, first_msg
+
+    def _apply_single_decision(
+        self,
+        desc: DeviceDescriptor,
+        allow: bool,
+        persist: bool,
+        prompt_uac: bool = False,
+    ) -> Tuple[bool, str]:
+        """Applies user Allow/Block choice to a single device descriptor."""
         decision = "ALLOW" if allow else "BLOCK"
         if persist:
             self.store.set_decision(desc, decision)
@@ -1036,6 +1168,7 @@ class HardwareTrustMonitor:
                     self._prompted_instances.discard(inst_key)
                     self._pnp_quarantined.discard(desc.instance_id)
                     self._pnp_quarantined.discard(inst_key)
+                    self._cleanup_composite_if_gone_locked(desc)
                 if was_tracked_present:
                     removed_to_notify.append(desc)
                 continue
@@ -1133,6 +1266,7 @@ class HardwareTrustMonitor:
                     if removed.transport == "USB":
                         self._session_allowed.discard(removed_inst.upper())
                         self.known_pnp_present_blocked.discard(removed_inst.upper())
+                    self._cleanup_composite_if_gone_locked(removed)
         # Do not auto-close the user's approval dialog if removal was caused by our own pnputil disable
         if self.on_device_removed and not is_self_pnp_disable:
             self.on_device_removed(h_device, removed_inst)

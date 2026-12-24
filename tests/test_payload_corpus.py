@@ -45,13 +45,11 @@ from corpus_trainer import (
     parse_ducky_script,
 )
 
-DEFAULT_CORPUS_ZIP = r"C:\Users\ravis\.gemini\antigravity\brain\3cf16ed1-f2ae-4c80-a2d0-a46e4f36918b\scratch\rubber_1.zip"
-
-
-def log_test(name: str, passed: bool, detail: str) -> bool:
-    icon = "✅ PASS" if passed else "❌ FAIL"
+def log_test(name: str, result, detail: str) -> str:
+    state = result if isinstance(result, str) else ("PASS" if result else "FAIL")
+    icon = {"PASS": "✅ PASS", "SKIP": "⏭️ SKIP", "FAIL": "❌ FAIL"}.get(state, state)
     print(f"[{icon}] {name:<54} | {detail}", flush=True)
-    return passed
+    return state
 
 
 def _type_string_into_guard(
@@ -258,29 +256,42 @@ def test_benign_and_corpus_benchmarks():
         if v.action == "BLOCK":
             aug_caught += 1
 
-    corpus_ok = True
-    corpus_detail = "offline corpus zip absent (verified built-in augmentation)"
-    if os.path.exists(DEFAULT_CORPUS_ZIP):
-        payloads = load_hak5_zip_payloads(DEFAULT_CORPUS_ZIP)
-        model_dict = {
-            "bias": guard.classifier.bias,
-            "threshold": guard.classifier.threshold,
-            "weights": guard.classifier.weights,
-        }
-        rep = benchmark_payload_replay(model_dict, payloads)
-        corpus_ok = (rep["security_recall"] >= 0.95) and (rep["windows_security_recall"] >= 0.95)
-        corpus_detail = (
-            f"Hak5 sec={rep['caught_security_scripts']}/{rep['total_security_scripts']} "
-            f"({rep['security_recall']*100:.1f}%), Win={rep['caught_windows_security_scripts']}/{rep['total_windows_security_scripts']} "
-            f"({rep['windows_security_recall']*100:.1f}%)"
+    builtin_ok = (len(fp_list) == 0) and (aug_caught == len(MALICIOUS_AUGMENTATION)) and (max_lat < 10.0)
+    res_builtin = log_test(
+        "Benign & Augmentation Replay (built-in only)",
+        builtin_ok,
+        f"benign={len(BENIGN_COMMANDS)-len(fp_list)}/{len(BENIGN_COMMANDS)}, aug={aug_caught}/{len(MALICIOUS_AUGMENTATION)}, max_lat={max_lat:.2f}ms [built-in only]",
+    )
+    return res_builtin
+
+
+def test_hak5_archive_replay() -> str:
+    env_zip = os.environ.get("SPECTRE_CORPUS_ZIP", "").strip()
+    if not env_zip or not os.path.isfile(env_zip):
+        print("[SKIP_ARCHIVE] Hak5 corpus replay not run (SPECTRE_CORPUS_ZIP not set or absent)", flush=True)
+        return log_test(
+            "Hak5 Corpus Archive Replay (IN-SAMPLE replay)",
+            "SKIP",
+            "SKIP_ARCHIVE: SPECTRE_CORPUS_ZIP not provided",
         )
 
-    ok = (len(fp_list) == 0) and (aug_caught == len(MALICIOUS_AUGMENTATION)) and (max_lat < 10.0) and corpus_ok
-    return log_test(
-        "Benign 0-FP & Hak5 Corpus Replay Benchmark",
-        ok,
-        f"benign={len(BENIGN_COMMANDS)-len(fp_list)}/{len(BENIGN_COMMANDS)}, aug={aug_caught}/{len(MALICIOUS_AUGMENTATION)}, max_lat={max_lat:.2f}ms | {corpus_detail}",
+    guard = PreEnterCommandGuard()
+    stats: dict[str, int] = {}
+    payloads = load_hak5_zip_payloads(env_zip, stats=stats)
+    model_dict = {
+        "bias": guard.classifier.bias,
+        "threshold": guard.classifier.threshold,
+        "weights": guard.classifier.weights,
+    }
+    rep = benchmark_payload_replay(model_dict, payloads)
+    corpus_ok = (rep["security_recall"] >= 0.95) and (rep["windows_security_recall"] >= 0.95)
+    excluded_cnt = stats.get("excluded_no_terminal_commands", 0)
+    corpus_detail = (
+        f"IN-SAMPLE replay: Hak5 sec={rep['caught_security_scripts']}/{rep['total_security_scripts']} "
+        f"({rep['security_recall']*100:.1f}%), Win={rep['caught_windows_security_scripts']}/{rep['total_windows_security_scripts']} "
+        f"({rep['windows_security_recall']*100:.1f}%), excluded_no_cmd={excluded_cnt}"
     )
+    return log_test("Hak5 Corpus Archive Replay (IN-SAMPLE replay)", corpus_ok, corpus_detail)
 
 
 def test_redteam_lolbin_and_multi_step_bypasses():
@@ -389,17 +400,23 @@ def main():
     print("========================================================================")
     print(" 🛡️ SPECTREKERNEL v2.0 PRE-ENTER GUARD & PAYLOAD CORPUS TEST SUITE")
     print("========================================================================")
-    r1 = test_duckyscript_parser()
-    r2 = test_base64_and_obfuscation_decode()
-    r3 = test_evasion_timing_and_pre_enter_replay()
-    r4 = test_privacy_context_isolation_and_allow_once()
-    r5 = test_benign_and_corpus_benchmarks()
-    r6 = test_redteam_lolbin_and_multi_step_bypasses()
-    r7 = test_buffer_cursor_unicode_padding_and_pause()
+    results = [
+        test_duckyscript_parser(),
+        test_base64_and_obfuscation_decode(),
+        test_evasion_timing_and_pre_enter_replay(),
+        test_privacy_context_isolation_and_allow_once(),
+        test_benign_and_corpus_benchmarks(),
+        test_hak5_archive_replay(),
+        test_redteam_lolbin_and_multi_step_bypasses(),
+        test_buffer_cursor_unicode_padding_and_pause(),
+    ]
     print("========================================================================")
-    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7
-    print(" ✅ ALL PRE-ENTER COMMAND GUARD TESTS PASSED" if all_ok else " ❌ COMMAND GUARD TESTS FAILED")
-    sys.exit(0 if all_ok else 1)
+    passed = sum(1 for r in results if r == "PASS")
+    skipped = sum(1 for r in results if r == "SKIP")
+    failed = sum(1 for r in results if r == "FAIL")
+    print(f" SUMMARY: {len(results)} run: {passed} pass / {skipped} skip / {failed} fail")
+    print(" ❌ COMMAND GUARD TESTS FAILED" if failed else " ✅ COMMAND GUARD SUITE COMPLETE")
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

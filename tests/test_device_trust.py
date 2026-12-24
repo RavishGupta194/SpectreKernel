@@ -43,10 +43,11 @@ from device_trust import (
 IS_WINDOWS = sys.platform.startswith("win")
 
 
-def log_test(name, passed, detail=""):
-    badge = "✅ PASS" if passed else "❌ FAIL"
+def log_test(name, result, detail=""):
+    state = result if isinstance(result, str) else ("PASS" if result else "FAIL")
+    badge = {"PASS": "✅ PASS", "SKIP": "⏭️ SKIP", "FAIL": "❌ FAIL"}.get(state, state)
     print(f"[{badge}] {name:<48} | {detail}")
-    return passed
+    return state
 
 
 def test_raw_path_and_vid_pid_parsing():
@@ -305,7 +306,7 @@ def test_live_windows_raw_input_monitor():
     if not IS_WINDOWS:
         return log_test(
             "Live Win32 Raw Input Monitor (Non-Windows Skip)",
-            True,
+            "SKIP",
             "Skipped Win32 window test on non-Windows host",
         )
 
@@ -626,8 +627,8 @@ def test_blackbox_cli_and_background_modes():
     if not IS_WINDOWS:
         return log_test(
             "Black-Box CLI & Background Mode",
-            cli_ok,
-            f"CLI --list RC={cli_res.returncode} (Win32 pythonw test skipped on Linux)",
+            "SKIP" if cli_ok else "FAIL",
+            f"CLI --list RC={cli_res.returncode} (Win32 pythonw checks skipped on non-Windows)",
         )
 
     help_res = subprocess.run(
@@ -654,19 +655,24 @@ def main():
     print("========================================================================")
     print(" 🛡️ SPECTREKERNEL v2.0 HARDWARE DEVICE TRUST TEST SUITE")
     print("========================================================================")
-    r1 = test_raw_path_and_vid_pid_parsing()
-    r2 = test_transport_classification_chains()
-    r3 = test_allowlist_never_autoadmits_and_handles_bt_reconnect()
-    r4 = test_session_allow_and_quarantine_state()
-    r5 = test_live_windows_raw_input_monitor()
-    r6 = test_whitebox_edge_cases_and_concurrency()
-    r7 = test_blackbox_cli_and_background_modes()
-    r8 = test_mouse_monitor_rule()
-    r9 = test_pnp_replug_popups_and_admin_mouse_lock()
+    results = [
+        test_raw_path_and_vid_pid_parsing(),
+        test_transport_classification_chains(),
+        test_allowlist_never_autoadmits_and_handles_bt_reconnect(),
+        test_session_allow_and_quarantine_state(),
+        test_live_windows_raw_input_monitor(),
+        test_whitebox_edge_cases_and_concurrency(),
+        test_blackbox_cli_and_background_modes(),
+        test_mouse_monitor_rule(),
+        test_pnp_replug_popups_and_admin_mouse_lock(),
+    ]
     print("========================================================================")
-    all_ok = r1 and r2 and r3 and r4 and r5 and r6 and r7 and r8 and r9
-    print(" ✅ ALL HARDWARE TRUST TESTS PASSED" if all_ok else " ❌ HARDWARE TRUST TESTS FAILED")
-    sys.exit(0 if all_ok else 1)
+    passed = sum(1 for r in results if r == "PASS")
+    skipped = sum(1 for r in results if r == "SKIP")
+    failed = sum(1 for r in results if r == "FAIL")
+    print(f" SUMMARY: {len(results)} run: {passed} pass / {skipped} skip / {failed} fail")
+    print(" ❌ HARDWARE TRUST TESTS FAILED" if failed else " ✅ ALL HARDWARE TRUST TESTS PASSED")
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 import os
@@ -228,29 +229,47 @@ def parse_ducky_script(raw_text: str, name: str = "payload.txt", category: str =
     )
 
 
-def load_hak5_zip_payloads(zip_path: str) -> List[ParsedDuckyPayload]:
+def load_hak5_zip_payloads(
+    zip_path: str,
+    stats: Optional[Dict[str, int]] = None,
+) -> List[ParsedDuckyPayload]:
     payloads: List[ParsedDuckyPayload] = []
+    total_files = 0
+    excluded_empty = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for member in sorted(zf.namelist()):
             if "/payloads/library/" not in member or not member.lower().endswith(".txt"):
                 continue
             if os.path.basename(member).lower() == "readme.txt":
                 continue
+            total_files += 1
             parts = member.split("/")
             subcat = parts[3] if len(parts) > 3 else "general"
             raw = zf.read(member).decode("utf-8", errors="ignore")
             parsed = parse_ducky_script(raw, name="/".join(parts[3:]), category=subcat)
             if parsed.target_commands:
                 payloads.append(parsed)
+            else:
+                excluded_empty += 1
+    if stats is not None:
+        stats["total_files"] = total_files
+        stats["loaded_payloads"] = len(payloads)
+        stats["excluded_no_terminal_commands"] = excluded_empty
     return payloads
 
 
-def load_directory_payloads(corpus_dir: str) -> List[ParsedDuckyPayload]:
+def load_directory_payloads(
+    corpus_dir: str,
+    stats: Optional[Dict[str, int]] = None,
+) -> List[ParsedDuckyPayload]:
     payloads: List[ParsedDuckyPayload] = []
+    total_files = 0
+    excluded_empty = 0
     for root, _, files in os.walk(corpus_dir):
         for fname in sorted(files):
             if not fname.lower().endswith(".txt") or fname.lower() == "readme.txt":
                 continue
+            total_files += 1
             fpath = os.path.join(root, fname)
             rel = os.path.relpath(fpath, corpus_dir)
             parts = rel.replace("\\", "/").split("/")
@@ -260,8 +279,14 @@ def load_directory_payloads(corpus_dir: str) -> List[ParsedDuckyPayload]:
                     parsed = parse_ducky_script(f.read(), name=rel, category=cat)
                 if parsed.target_commands:
                     payloads.append(parsed)
+                else:
+                    excluded_empty += 1
             except OSError:
                 continue
+    if stats is not None:
+        stats["total_files"] = total_files
+        stats["loaded_payloads"] = len(payloads)
+        stats["excluded_no_terminal_commands"] = excluded_empty
     return payloads
 
 
@@ -467,14 +492,18 @@ def train_logistic_model(
 
 def evaluate_predictions(
     model_dict: Dict[str, object],
-    eval_samples: Sequence[Tuple[str, int, bool, bool]],
-) -> Dict[str, float]:
+    eval_samples: Sequence[Tuple],
+) -> Dict[str, object]:
     bias = float(model_dict["bias"])
     thresh = float(model_dict["threshold"])
     weights = model_dict["weights"]
 
     tp = fp = tn = fn = 0
-    for raw_cmd, y, win_r, robotic in eval_samples:
+    for row in eval_samples:
+        if len(row) == 5:
+            _, raw_cmd, y, win_r, robotic = row
+        else:
+            raw_cmd, y, win_r, robotic = row
         combined, decoded = normalize_and_decode_command(raw_cmd)
         crit = detect_critical_patterns(combined, raw_cmd, decoded)
         feats = extract_features(combined, len(decoded), win_r, robotic)
@@ -490,17 +519,35 @@ def evaluate_predictions(
         else:
             fn += 1
 
+    n_pos = tp + fn
+    n_neg = tn + fp
     precision = tp / max(1, tp + fp)
     recall = tp / max(1, tp + fn)
     fpr = fp / max(1, fp + tn)
+    acc = (tp + tn) / max(1, n_pos + n_neg)
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
     return {
         "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-        "precision": precision, "recall": recall, "fpr": fpr,
+        "n_pos": n_pos, "n_neg": n_neg,
+        "accuracy": acc, "precision": precision, "recall": recall, "fpr": fpr, "f1": f1,
+        "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
     }
 
 
-def build_training_samples(payloads: Sequence[ParsedDuckyPayload]) -> List[Tuple[str, int, bool, bool]]:
-    samples: List[Tuple[str, int, bool, bool]] = []
+def _benign_group_id(raw_cmd: str) -> str:
+    norm = re.sub(r"\s+", " ", (raw_cmd or "").strip().lower())
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return f"benign:{digest}"
+
+
+def build_grouped_training_samples(
+    payloads: Sequence[ParsedDuckyPayload],
+) -> List[Tuple[str, str, int, bool, bool]]:
+    """
+    Builds `(group_id, cmd, label, win_r, robotic)` samples so train/test splitting
+    strictly groups commands by payload archive entry (no intra-payload leakage).
+    """
+    samples: List[Tuple[str, str, int, bool, bool]] = []
     seen: set[str] = set()
 
     security_cats = {"credentials", "execution", "exfiltration", "remote_access", "recon", "general", "incident_response"}
@@ -508,7 +555,9 @@ def build_training_samples(payloads: Sequence[ParsedDuckyPayload]) -> List[Tuple
         cmds = p.target_commands
         if not cmds:
             continue
-        # Only take shell/URL/script-executing prank payloads, skip pure joke prose
+        group_id = f"payload:{p.name}"
+        has_win_r = "WIN_R" in p.triggers or "WIN_X" in p.triggers
+        is_fast = bool(p.default_delay_ms <= 35)
         for cmd in cmds:
             key = cmd.strip().lower()
             if p.category == "prank" and not _SHELL_LAUNCHER_HINTS.search(cmd):
@@ -518,19 +567,52 @@ def build_training_samples(payloads: Sequence[ParsedDuckyPayload]) -> List[Tuple
             if key in seen:
                 continue
             seen.add(key)
-            has_win_r = "WIN_R" in p.triggers or "WIN_X" in p.triggers
-            is_fast = bool(p.default_delay_ms <= 35)
-            samples.append((cmd, 1, has_win_r, is_fast))
+            samples.append((group_id, cmd, 1, has_win_r, is_fast))
 
-    for m in MALICIOUS_AUGMENTATION:
-        if m.lower() not in seen:
-            seen.add(m.lower())
-            samples.append((m, 1, True, True))
+    for idx, m in enumerate(MALICIOUS_AUGMENTATION):
+        key = m.strip().lower()
+        if key not in seen:
+            seen.add(key)
+            samples.append((f"aug:{idx}", m, 1, True, True))
 
+    seen_benign: set[str] = set()
     for b in BENIGN_COMMANDS:
-        samples.append((b, 0, False, False))
+        key = re.sub(r"\s+", " ", b.strip().lower())
+        if key in seen_benign:
+            continue
+        seen_benign.add(key)
+        samples.append((_benign_group_id(b), b, 0, False, False))
 
     return samples
+
+
+def build_training_samples(payloads: Sequence[ParsedDuckyPayload]) -> List[Tuple[str, int, bool, bool]]:
+    return [row[1:] for row in build_grouped_training_samples(payloads)]
+
+
+def split_samples_by_group(
+    grouped_samples: Sequence[Tuple[str, str, int, bool, bool]],
+    train_ratio: float = 0.80,
+    seed: int = 42,
+) -> Tuple[List[Tuple[str, int, bool, bool]], List[Tuple[str, int, bool, bool]], List[str], List[str]]:
+    """Splits samples strictly by `group_id` so zero groups span train and test sets."""
+    unique_groups = sorted({row[0] for row in grouped_samples})
+    rng = random.Random(seed)
+    rng.shuffle(unique_groups)
+    split_idx = int(len(unique_groups) * train_ratio)
+    train_group_set = set(unique_groups[:split_idx])
+    test_group_set = set(unique_groups[split_idx:])
+
+    train_samples: List[Tuple[str, int, bool, bool]] = []
+    test_samples: List[Tuple[str, int, bool, bool]] = []
+    for gid, cmd, y, win_r, robotic in grouped_samples:
+        item = (cmd, y, win_r, robotic)
+        if gid in train_group_set:
+            train_samples.append(item)
+        else:
+            test_samples.append(item)
+
+    return train_samples, test_samples, sorted(train_group_set), sorted(test_group_set)
 
 
 def benchmark_payload_replay(model_dict: Dict[str, object], payloads: Sequence[ParsedDuckyPayload]) -> Dict[str, object]:
@@ -595,44 +677,85 @@ def main() -> None:
     parser.add_argument("--corpus-dir", default=None, help="Directory of extracted DuckyScript .txt payloads")
     parser.add_argument("--out", default=DEFAULT_MODEL_PATH, help="Output JSON model path")
     parser.add_argument("--threshold", type=float, default=0.80, help="Classifier decision threshold")
+    parser.add_argument("--force", action="store_true", help="Allow overwriting an existing model file when no archive/dir is supplied or --out targets the shipped model")
     args = parser.parse_args()
 
     payloads: List[ParsedDuckyPayload] = []
+    zip_stats: Dict[str, int] = {"total_files": 0, "loaded_payloads": 0, "excluded_no_terminal_commands": 0}
+    dir_stats: Dict[str, int] = {"total_files": 0, "loaded_payloads": 0, "excluded_no_terminal_commands": 0}
     if args.corpus_zip:
-        payloads.extend(load_hak5_zip_payloads(args.corpus_zip))
+        payloads.extend(load_hak5_zip_payloads(args.corpus_zip, stats=zip_stats))
     if args.corpus_dir:
-        payloads.extend(load_directory_payloads(args.corpus_dir))
+        payloads.extend(load_directory_payloads(args.corpus_dir, stats=dir_stats))
 
-    samples = build_training_samples(payloads)
-    rng = random.Random(42)
-    shuffled = list(samples)
-    rng.shuffle(shuffled)
+    excluded_empty = zip_stats["excluded_no_terminal_commands"] + dir_stats["excluded_no_terminal_commands"]
+    grouped_samples = build_grouped_training_samples(payloads)
+    samples = [row[1:] for row in grouped_samples]
+    seed = 42
+    train_split, test_split, train_groups, test_groups = split_samples_by_group(
+        grouped_samples, train_ratio=0.80, seed=seed
+    )
 
-    # 80/20 held-out split to measure generalization honestly
-    split = int(len(shuffled) * 0.8)
-    train_split, test_split = shuffled[:split], shuffled[split:]
-    cv_model = train_logistic_model(train_split, threshold=args.threshold)
+    cv_model = train_logistic_model(train_split, threshold=args.threshold, seed=seed)
     cv_metrics = evaluate_predictions(cv_model, test_split)
 
-    # Train final model on full curated corpus + benign set and export JSON
-    final_model = train_logistic_model(samples, threshold=args.threshold)
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(final_model, f, indent=2)
+    # Train final model on full curated dataset (held-out eval stored alongside)
+    final_model = train_logistic_model(samples, threshold=args.threshold, seed=seed)
+    final_model["metadata"]["heldout"] = {
+        "split_method": "payload_grouped_80_20",
+        "seed": seed,
+        "train_groups": len(train_groups),
+        "heldout_groups": len(test_groups),
+        "n_train": len(train_split),
+        "n_heldout_total": len(test_split),
+        "n_pos": cv_metrics["n_pos"],
+        "n_neg": cv_metrics["n_neg"],
+        "precision": round(float(cv_metrics["precision"]), 4),
+        "recall": round(float(cv_metrics["recall"]), 4),
+        "fpr": round(float(cv_metrics["fpr"]), 4),
+        "accuracy": round(float(cv_metrics["accuracy"]), 4),
+        "f1": round(float(cv_metrics["f1"]), 4),
+        "confusion_matrix": cv_metrics["confusion_matrix"],
+    }
+
+    has_corpus = bool(args.corpus_zip or args.corpus_dir)
+    out_abs = os.path.abspath(args.out)
+    default_abs = os.path.abspath(DEFAULT_MODEL_PATH)
+    wrote_model = False
+    if (not has_corpus and os.path.exists(out_abs) and not args.force) or (
+        out_abs == default_abs and os.path.exists(default_abs) and not args.force
+    ):
+        print(f"[SAFETY] Existing model preserved (not overwritten without --force): {args.out}")
+    else:
+        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+        with open(out_abs, "w", encoding="utf-8") as f:
+            json.dump(final_model, f, indent=2)
+        wrote_model = True
 
     benign_eval = [(b, 0, False, False) for b in BENIGN_COMMANDS]
     benign_res = evaluate_predictions(final_model, benign_eval)
     replay_res = benchmark_payload_replay(final_model, payloads) if payloads else None
 
     print("========================================================================")
-    print(" 🛡️ SPECTREKERNEL v2.0 PAYLOAD CORPUS CLASSIFIER TRAINING REPORT")
+    print(" SPECTREKERNEL v2.0 PAYLOAD CORPUS CLASSIFIER TRAINING REPORT")
     print("========================================================================")
-    print(f"Loaded DuckyScripts : {len(payloads)} | Training samples: {len(samples)}")
-    print(f"Model saved to      : {args.out} ({final_model['metadata']['feature_count']} features)")
-    print(f"Held-out 20% Eval   : Precision={cv_metrics['precision']*100:.1f}% | Recall={cv_metrics['recall']*100:.1f}% | FPR={cv_metrics['fpr']*100:.1f}%")
-    print(f"Benign Dev Commands : {benign_res['tn']}/{benign_res['tn']+benign_res['fp']} allowed cleanly (FP={benign_res['fp']})")
+    print(f"Loaded DuckyScripts         : {len(payloads)} (excluded {excluded_empty} for having no terminal commands)")
+    print(f"Training Samples            : {len(samples)} ({len(train_groups)} train groups / {len(test_groups)} held-out groups, seed={seed})")
+    if wrote_model:
+        print(f"Model saved to              : {args.out} ({final_model['metadata']['feature_count']} features)")
+    else:
+        print(f"Model save skipped (safety) : {args.out} unchanged")
+    print(
+        f"HELD-OUT (payload-grouped)  : n_pos={cv_metrics['n_pos']}, n_neg={cv_metrics['n_neg']}, "
+        f"Precision={cv_metrics['precision']*100:.1f}% | Recall={cv_metrics['recall']*100:.1f}% | "
+        f"FPR={cv_metrics['fpr']*100:.1f}% | CM={cv_metrics['confusion_matrix']}"
+    )
+    print(f"IN-SAMPLE replay (Benign)   : {benign_res['tn']}/{benign_res['tn']+benign_res['fp']} allowed (FP={benign_res['fp']})")
     if replay_res:
-        print(f"Security Corpus     : Caught {replay_res['caught_security_scripts']}/{replay_res['total_security_scripts']} scripts ({replay_res['security_recall']*100:.1f}%)")
+        print(
+            f"IN-SAMPLE replay (Corpus)   : Caught {replay_res['caught_security_scripts']}/{replay_res['total_security_scripts']} scripts "
+            f"({replay_res['security_recall']*100:.1f}%) ['caught' = at least one command blocked]"
+        )
         print(f"Windows Security    : Caught {replay_res['caught_windows_security_scripts']}/{replay_res['total_windows_security_scripts']} scripts ({replay_res['windows_security_recall']*100:.1f}%)")
         if replay_res["missed_samples"]:
             print("Sample missed non-matching scripts (e.g. non-Windows/GUI/generic):")

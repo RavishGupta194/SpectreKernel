@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import time
 import json
+from typing import Optional
 import ctypes
 from ctypes import wintypes
 import threading
@@ -32,6 +33,7 @@ import urllib.error
 import winsound
 from xml.sax.saxutils import escape as xml_escape
 from collections import deque
+from datetime import datetime, timezone
 
 try:
     import psutil
@@ -44,7 +46,13 @@ except ImportError:
     tk = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from command_guard import CommandVerdict, PreEnterCommandGuard
+from command_guard import (
+    AllowOnceBroker,
+    CommandVerdict,
+    PreEnterCommandGuard,
+    is_sensitive_terminal_context,
+    sanitize_command_for_log,
+)
 from device_trust import (
     DeviceDescriptor,
     HardwareTrustMonitor,
@@ -57,10 +65,93 @@ from process_guard import ProcessThreat, WindowsProcessGuard
 LOGS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "logs"))
 NODE_TOKEN_FILE = os.path.join(LOGS_DIR, "node_auth.token")
 SHIELD_LOG_FILE = os.path.join(LOGS_DIR, "badusb_shield.log")
+SECURITY_EVENTS_FILE = os.path.join(LOGS_DIR, "security_events.jsonl")
 TASK_NAME = "SpectreKernelBadUSBShield"
 MUTEX_NAME = r"Local\SpectreKernelBadUSBShield"
 WM_APP_REHOOK = 0x8001
 ERROR_ALREADY_EXISTS = 183
+DEFAULT_AUDIT_INCLUDE_COMMAND = False
+_audit_log_lock = threading.Lock()
+
+
+def _audit_include_command_enabled(explicit_flag: Optional[bool] = None) -> bool:
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    if DEFAULT_AUDIT_INCLUDE_COMMAND:
+        return True
+    return os.environ.get("SPECTRE_AUDIT_INCLUDE_COMMAND", "").strip().lower() in ("1", "true", "yes")
+
+
+def _safe_command_preview(raw_cmd: str, win_title: str = "", include_command: Optional[bool] = None, max_len: int = 180) -> str:
+    txt = (raw_cmd or "").strip()
+    if not txt:
+        return ""
+    if is_sensitive_terminal_context(txt, win_title):
+        return "[SENSITIVE_INPUT_REDACTED]"
+    if not _audit_include_command_enabled(include_command):
+        return "[OMITTED_METADATA_ONLY]"
+    return sanitize_command_for_log(txt, max_len=max_len)
+
+
+def emit_security_audit_event(
+    *,
+    source: str,
+    decision: str,
+    rule_hits: list = None,
+    ml_score=None,
+    heuristic_risk: float = 0.0,
+    analysis_coverage: str = "",
+    latency_ms=None,
+    target_window: str = "",
+    target_file: str = "",
+    raw_command: str = "",
+    reasons: list = None,
+    pid: int = 0,
+    extra: dict = None,
+    log_path: Optional[str] = None,
+    include_command: Optional[bool] = None,
+) -> dict:
+    """
+    Appends one sanitized ALLOW/WARN/BLOCK security audit entry to structured JSONL logs.
+    Defaults to metadata-only retention (`command_logged=False`) unless explicitly enabled
+    on a non-sensitive command; sensitive inputs are always redacted or omitted.
+    """
+    dest_path = log_path or SECURITY_EVENTS_FILE
+    log_cmd = _audit_include_command_enabled(include_command)
+    redacted_preview = sanitize_command_for_log(raw_command) if (raw_command and log_cmd) else ""
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "source": source,
+        "decision": decision,
+        "privacy_mode": "REDACTED" if log_cmd else "METADATA_ONLY",
+        "command_logged": bool(raw_command and log_cmd),
+        "rule_hits": list(rule_hits or []),
+        "ml_score": round(float(ml_score), 4) if ml_score is not None else None,
+        "heuristic_risk": round(float(heuristic_risk or 0.0), 4),
+        "analysis_coverage": analysis_coverage or "UNKNOWN",
+        "latency_ms": round(float(latency_ms), 3) if latency_ms is not None else None,
+        "target_window": target_window or "",
+        "target_file": target_file or "",
+        "redacted_command": redacted_preview,
+        "reasons": list(reasons or []),
+        "pid": int(pid or 0),
+    }
+    if extra:
+        record.update(extra)
+    try:
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        with _audit_log_lock:
+            if os.path.exists(dest_path) and os.path.getsize(dest_path) > 5 * 1024 * 1024:
+                backup = dest_path + ".1"
+                try:
+                    os.replace(dest_path, backup)
+                except OSError:
+                    pass
+            with open(dest_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=True) + "\n")
+    except OSError:
+        pass
+    return record
 
 
 def _configure_background_logging(force_file=False):
@@ -70,8 +161,11 @@ def _configure_background_logging(force_file=False):
     os.makedirs(LOGS_DIR, exist_ok=True)
     try:
         if os.path.exists(SHIELD_LOG_FILE) and os.path.getsize(SHIELD_LOG_FILE) > 2 * 1024 * 1024:
-            with open(SHIELD_LOG_FILE, "w", encoding="utf-8") as f:
-                f.write("[*] Rotated badusb_shield.log (>2MB)\n")
+            backup = SHIELD_LOG_FILE + ".1"
+            try:
+                os.replace(SHIELD_LOG_FILE, backup)
+            except OSError:
+                pass
         log_fp = open(SHIELD_LOG_FILE, "a", encoding="utf-8", buffering=1)
         sys.stdout = log_fp
         sys.stderr = log_fp
@@ -175,8 +269,85 @@ command_guard = None
 process_guard = None
 gui_prompts_enabled = True
 _prompt_lock = threading.Lock()
-_active_prompt = {"root": None, "instance_id": None}
+_active_prompt = {"root": None, "instance_id": None, "instance_ids": set()}
 _main_hook_tid = 0
+_dashboard_tx_queue = queue.Queue(maxsize=64)
+_dashboard_tx_started = False
+_audit_event_queue = queue.Queue(maxsize=256)
+_audit_worker_started = False
+
+
+def _audit_event_worker():
+    while True:
+        kwargs = _audit_event_queue.get()
+        try:
+            emit_security_audit_event(**kwargs)
+        except Exception:
+            pass
+        finally:
+            _audit_event_queue.task_done()
+
+
+def _ensure_audit_worker():
+    global _audit_worker_started
+    if not _audit_worker_started:
+        _audit_worker_started = True
+        threading.Thread(target=_audit_event_worker, daemon=True, name="spectre-audit-writer").start()
+
+
+def enqueue_security_audit_event(**kwargs):
+    """Non-blocking audit queue helper safe for WH_KEYBOARD_LL hook thread."""
+    _ensure_audit_worker()
+    try:
+        _audit_event_queue.put_nowait(kwargs)
+    except queue.Full:
+        pass
+
+
+def _dashboard_tx_worker():
+    default_url = "http://localhost:5001/api/v1/event"
+    while True:
+        item = _dashboard_tx_queue.get()
+        try:
+            if isinstance(item, tuple) and len(item) == 2:
+                url, payload = item
+            else:
+                url, payload = default_url, item
+            headers = {'Content-Type': 'application/json'}
+            token = get_node_token()
+            if token:
+                headers['X-Spectre-Token'] = token
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode('utf-8'),
+                headers=headers,
+                method='POST'
+            )
+            with urllib.request.urlopen(req, timeout=1.5):
+                pass
+        except Exception:
+            pass
+        finally:
+            _dashboard_tx_queue.task_done()
+
+
+def _ensure_dashboard_tx_worker():
+    global _dashboard_tx_started
+    if not _dashboard_tx_started:
+        _dashboard_tx_started = True
+        threading.Thread(target=_dashboard_tx_worker, daemon=True, name="spectre-dashboard-tx").start()
+
+
+def send_allow_once_arm_to_daemon(grace_info: dict):
+    """Propagates Pre-ENTER-armed 15s process grace to daemon /api/v1/allow-once/arm."""
+    if not isinstance(grace_info, dict) or not grace_info.get("cmd"):
+        return
+    _ensure_dashboard_tx_worker()
+    try:
+        _dashboard_tx_queue.put_nowait(("http://localhost:5001/api/v1/allow-once/arm", dict(grace_info)))
+    except queue.Full:
+        pass
+
 
 def send_alert_to_dashboard(
     attack_desc,
@@ -186,36 +357,39 @@ def send_alert_to_dashboard(
     target="Windows Raw Input Subsystem (WH_KEYBOARD_LL)",
     action="BLOCKED (DROPPED & KILLED)",
     pid=0,
+    latency_us=None,
+    decision="",
+    ml_score=None,
+    heuristic_risk=None,
+    analysis_coverage="",
+    enforcement_status="",
+    dedup_key="",
+    pre_execution_prevented=None,
+    prevention_stage="",
 ):
-    """Posts neutralized threat alert to SpectreKernel engine /api/v1/event"""
-    def _post():
-        url = "http://localhost:5001/api/v1/event"
-        payload = {
-            "name": name,
-            "pid": int(pid or 0),
-            "rule": rule_id,
-            "desc": f"{attack_desc} (Speed: ~{speed_wpm} WPM)." if speed_wpm else attack_desc,
-            "target": target,
-            "action": action,
-            "entropy": 8.0
-        }
-        headers = {'Content-Type': 'application/json'}
-        token = get_node_token()
-        if token:
-            headers['X-Spectre-Token'] = token
-        try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode('utf-8'),
-                headers=headers,
-                method='POST'
-            )
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                pass
-        except Exception:
-            pass
-
-    threading.Thread(target=_post, daemon=True).start()
+    """Queues neutralized threat alert for SpectreKernel engine /api/v1/event without unbounded threads."""
+    _ensure_dashboard_tx_worker()
+    payload = {
+        "name": name,
+        "pid": int(pid or 0),
+        "rule": rule_id,
+        "desc": f"{attack_desc} (Speed: ~{speed_wpm} WPM)." if speed_wpm else attack_desc,
+        "target": target,
+        "action": action,
+        "decision": decision or action,
+        "latency_us": round(float(latency_us), 2) if latency_us is not None else None,
+        "ml_score": round(float(ml_score), 4) if ml_score is not None else None,
+        "heuristic_risk": round(float(heuristic_risk), 4) if heuristic_risk is not None else None,
+        "analysis_coverage": analysis_coverage or "",
+        "enforcement_status": enforcement_status or "",
+        "dedup_key": dedup_key or "",
+        "pre_execution_prevented": pre_execution_prevented,
+        "prevention_stage": prevention_stage or "",
+    }
+    try:
+        _dashboard_tx_queue.put_nowait(payload)
+    except queue.Full:
+        pass
 
 def neutralize_windows_run_dialog():
     """Finds and forcefully closes the Windows 'Run' dialog (#32770)"""
@@ -247,11 +421,27 @@ def _remediation_worker():
             print(f"    └─ Dashboard Alert: Dispatched to SpectreKernel Engine (Total Neutralized: {blocked_count})", flush=True)
 
             neutralize_windows_run_dialog()
+            emit_security_audit_event(
+                source="BadUSBKeystrokeBurstGuard",
+                decision="BLOCK",
+                rule_hits=["RULE_001_BADUSB_INJECTION"],
+                heuristic_risk=0.98,
+                analysis_coverage="KEYSTROKE_CADENCE_TIMING",
+                latency_ms=dt_avg * 1000.0,
+                reasons=[f"Keystroke burst (~{speed_wpm} WPM, avg dt {dt_avg*1000:.1f}ms)"],
+            )
             try:
                 winsound.MessageBeep(winsound.MB_ICONHAND)
             except Exception:
                 pass
-            send_alert_to_dashboard("Inhuman Keystroke Injection Burst", speed_wpm)
+            send_alert_to_dashboard(
+                "Inhuman Keystroke Injection Burst",
+                speed_wpm,
+                latency_us=dt_avg * 1_000_000.0,
+                decision="BLOCK",
+                heuristic_risk=0.98,
+                analysis_coverage="KEYSTROKE_CADENCE_TIMING",
+            )
         except Exception:
             pass
         finally:
@@ -344,31 +534,125 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
 
     return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
-def _on_rogue_process_killed(threat: ProcessThreat):
-    """Alert and dashboard dispatch when Step 3 WindowsProcessGuard neutralizes a rogue spawn."""
+def _on_command_evaluated(verdict: CommandVerdict):
+    """Enqueues metadata-only structured audit events off the WH_KEYBOARD_LL hook thread."""
+    enqueue_security_audit_event(
+        source="PreEnterCommandGuard",
+        decision=verdict.decision or verdict.action,
+        rule_hits=verdict.rule_hits,
+        ml_score=verdict.ml_score,
+        heuristic_risk=verdict.heuristic_risk,
+        analysis_coverage=verdict.analysis_coverage,
+        latency_ms=verdict.latency_ms,
+        target_window=verdict.target_window,
+        target_file=verdict.target_file,
+        raw_command="",
+        reasons=verdict.reasons,
+        extra={
+            "analysis_completeness": getattr(verdict, "analysis_completeness", "COMPLETE"),
+            "verified_safe": getattr(verdict, "verified_safe", False),
+            "pre_execution_prevented": getattr(verdict, "pre_execution_prevented", False),
+            "prevention_stage": getattr(verdict, "prevention_stage", "NONE"),
+        },
+        include_command=False,
+    )
+
+
+def _on_rogue_process_warn(threat: ProcessThreat):
+    """Logs non-blocking process warnings (e.g. uncorroborated ML match) without killing the process."""
     ts = time.strftime("%H:%M:%S")
-    print(f"\n[!] 🚨 [{ts}] ROGUE PROCESS / LOLBIN NEUTRALIZED! ({threat.name}, PID: {threat.pid})", flush=True)
+    cmd_disp = _safe_command_preview(threat.cmdline, threat.parent_name)
+    print(f"\n[*] ⚠️ [{ts}] PROCESS MONITOR WARNING ({threat.name}, PID: {threat.pid}) — Observed Only", flush=True)
+    print(f"    ├─ Cmdline   : {cmd_disp}", flush=True)
+    print(f"    └─ Reason(s) : {'; '.join(threat.reasons)}", flush=True)
+    emit_security_audit_event(
+        source="WindowsProcessGuard",
+        decision="WARN",
+        rule_hits=threat.rule_hits,
+        ml_score=threat.ml_score,
+        heuristic_risk=threat.heuristic_risk,
+        analysis_coverage=threat.analysis_coverage,
+        target_window=threat.parent_name,
+        target_file=threat.target_file,
+        raw_command=threat.cmdline,
+        reasons=threat.reasons,
+        pid=threat.pid,
+    )
+
+
+def _on_rogue_process_killed(threat: ProcessThreat):
+    """Alert and dashboard dispatch reporting verified post-spawn containment outcome."""
+    ts = time.strftime("%H:%M:%S")
+    cmd_disp = _safe_command_preview(threat.cmdline, threat.parent_name)
+    enf_status = (threat.enforcement_status or ("SUCCESS" if threat.terminated else "FAILED")).upper()
+    banner = {
+        "SUCCESS": "ROGUE PROCESS TERMINATED (Post-Spawn Containment)",
+        "PARTIAL": "ROGUE PROCESS PARTIAL TERMINATION (Descendant(s) Survived)",
+        "FAILED": "ROGUE PROCESS TERMINATION FAILED (Target Still Running / AccessDenied)",
+        "ALREADY_EXITED": "ROGUE PROCESS EXITED BEFORE CONTAINMENT",
+        "SIMULATED": "ROGUE PROCESS FLAGGED (Dry-Run Simulation)",
+    }.get(enf_status, f"ROGUE PROCESS STATUS: {enf_status}")
+    action_str = {
+        "SUCCESS": "PROCESS TREE TERMINATED",
+        "PARTIAL": "PARTIAL TERMINATION",
+        "FAILED": "KILL_FAILED",
+        "ALREADY_EXITED": "ALREADY_EXITED",
+        "SIMULATED": "SIMULATED",
+    }.get(enf_status, enf_status)
+    print(f"\n[!] 🚨 [{ts}] {banner}! ({threat.name}, PID: {threat.pid})", flush=True)
     if threat.parent_name:
         print(f"    ├─ Parent    : {threat.parent_name} (PPID {threat.ppid})", flush=True)
     if threat.target_file:
         print(f"    ├─ Script    : {threat.target_file}", flush=True)
     if threat.c2_remote:
         print(f"    ├─ C2 Remote : {threat.c2_remote}", flush=True)
-    print(f"    ├─ Cmdline   : {threat.cmdline[:180]}", flush=True)
+    print(f"    ├─ Cmdline   : {cmd_disp}", flush=True)
+    print(f"    ├─ Outcome   : {enf_status} | Killed={threat.killed_pids} | Survived={threat.survived_pids}", flush=True)
+    print(f"    ├─ Rules     : {', '.join(threat.rule_hits) or 'N/A'} | Risk: {threat.heuristic_risk * 100:.0f}%", flush=True)
     print(f"    └─ Reason(s) : {'; '.join(threat.reasons)}", flush=True)
-    try:
-        winsound.MessageBeep(winsound.MB_ICONHAND)
-    except Exception:
-        pass
-    target_info = threat.c2_remote or threat.target_file or threat.name
-    send_alert_to_dashboard(
-        attack_desc=f"{'; '.join(threat.reasons[:2])}: {threat.cmdline[:120]}",
-        speed_wpm=0,
-        name=f"Rogue Process Neutralized ({threat.name})",
-        rule_id="RULE_004_ROGUE_PROCESS_SPAWN",
-        target=target_info,
-        action="PROCESS TREE TERMINATED",
+    emit_security_audit_event(
+        source="WindowsProcessGuard",
+        decision=threat.decision or "KILL",
+        rule_hits=threat.rule_hits,
+        ml_score=threat.ml_score,
+        heuristic_risk=threat.heuristic_risk,
+        analysis_coverage=threat.analysis_coverage,
+        target_window=threat.parent_name,
+        target_file=threat.target_file,
+        raw_command=threat.cmdline,
+        reasons=threat.reasons,
         pid=threat.pid,
+        extra={
+            "c2_remote": threat.c2_remote,
+            "enforcement_status": enf_status,
+            "terminated": threat.terminated,
+            "pre_execution_prevented": False,
+            "prevention_stage": threat.prevention_stage,
+        },
+    )
+    if enf_status in ("SUCCESS", "PARTIAL", "FAILED"):
+        try:
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            pass
+    target_info = threat.c2_remote or threat.target_file or threat.name
+    desc_tail = cmd_disp[:120] if _audit_include_command_enabled() else f"{threat.name} ({threat.analysis_coverage or 'PROCESS_RULES'})"
+    send_alert_to_dashboard(
+        attack_desc=f"{'; '.join(threat.reasons[:2])}: {desc_tail}",
+        speed_wpm=0,
+        name=f"{banner} ({threat.name})",
+        rule_id=",".join(threat.rule_hits) or "RULE_004_ROGUE_PROCESS_SPAWN",
+        target=target_info,
+        action=action_str,
+        pid=threat.pid,
+        decision=threat.decision or "KILL",
+        ml_score=threat.ml_score,
+        heuristic_risk=threat.heuristic_risk,
+        analysis_coverage=threat.analysis_coverage,
+        enforcement_status=enf_status,
+        dedup_key=f"proc_kill:{int(threat.pid or 0)}",
+        pre_execution_prevented=False,
+        prevention_stage=threat.prevention_stage,
     )
 
 
@@ -391,6 +675,9 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         return
 
     clone_risk = trust_store.has_vid_pid_clone_risk(desc) if trust_store else False
+    siblings = trust_monitor.get_composite_siblings(desc)
+    sibling_kinds = sorted({s.device_kind for s in siblings})
+    sibling_ids = {s.instance_id for s in siblings} | {desc.instance_id}
     root = tk.Tk()
     root.title("SpectreKernel - Untrusted Hardware Quarantined")
     root.attributes("-topmost", True)
@@ -403,6 +690,10 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         f"VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}",
         f"Instance ID: {desc.instance_id}",
     ]
+    if len(siblings) > 1:
+        lines.append(f"Composite Interfaces ({len(siblings)}): {', '.join(sibling_kinds)} (single decision applies to all)")
+        if "MOUSE" in sibling_kinds and "KEYBOARD" in sibling_kinds:
+            lines.append("WARNING: Composite dongle exposes a HID KEYBOARD interface alongside mouse input!")
     if pnp_disabled:
         lines.append("Quarantine Mode: Hardware HID driver disabled via pnputil (Admin).")
     elif desc.device_kind == "KEYBOARD":
@@ -589,6 +880,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     with _prompt_lock:
         _active_prompt["root"] = root
         _active_prompt["instance_id"] = desc.instance_id
+        _active_prompt["instance_ids"] = sibling_ids
     try:
         root.mainloop()
     finally:
@@ -596,6 +888,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
             if _active_prompt["root"] is root:
                 _active_prompt["root"] = None
                 _active_prompt["instance_id"] = None
+                _active_prompt["instance_ids"] = set()
 
 
 def _on_device_removed(_h_device, removed_instance_id):
@@ -604,7 +897,8 @@ def _on_device_removed(_h_device, removed_instance_id):
     with _prompt_lock:
         root = _active_prompt.get("root")
         active_id = _active_prompt.get("instance_id")
-        if root is not None and active_id == removed_instance_id:
+        active_ids = _active_prompt.get("instance_ids") or set()
+        if root is not None and (removed_instance_id == active_id or removed_instance_id in active_ids):
             try:
                 root.after(0, root.destroy)
             except Exception:
@@ -831,17 +1125,20 @@ def _show_command_guard_dialog(verdict: CommandVerdict):
     root.configure(bg="#0f172a")
     root.resizable(False, False)
 
-    preview = verdict.raw_command[:260] + ("..." if len(verdict.raw_command) > 260 else "")
+    preview = verdict.redacted_command or sanitize_command_for_log(verdict.raw_command, max_len=260)
+    ml_str = f"{verdict.ml_score * 100:.1f}%" if verdict.ml_score is not None else "N/A (script file)"
     lines = [
         f"Window / Context : {verdict.target_window or 'Terminal'}",
-        f"Confidence       : {verdict.probability * 100:.1f}% ({verdict.latency_ms:.2f}ms)",
+        f"Heuristic Risk   : {verdict.heuristic_risk * 100:.1f}% | Measured Latency: {verdict.latency_ms:.2f}ms",
+        f"Raw CLI ML       : {ml_str} | Coverage: {verdict.analysis_coverage}",
+        f"Triggered Rules  : {', '.join(verdict.rule_hits) or 'None'}",
         f"Reason(s)        : {'; '.join(verdict.reasons[:3]) or 'Suspicious script pattern'}",
         f"Blocked Command  : {preview}",
     ]
     if verdict.target_file:
         lines.insert(1, f"Script File      : {verdict.target_file}")
     if verdict.decoded_payloads:
-        dec_prev = verdict.decoded_payloads[0][:180]
+        dec_prev = sanitize_command_for_log(verdict.decoded_payloads[0], max_len=180)
         lines.append(f"Decoded Base64   : {dec_prev}")
 
     tk.Label(
@@ -882,7 +1179,22 @@ def _show_command_guard_dialog(verdict: CommandVerdict):
 
     def _allow_once():
         if command_guard is not None:
-            command_guard.allow_once(verdict.raw_command)
+            command_guard.allow_once(
+                verdict.raw_command,
+                target_file=verdict.target_file,
+                expected_hwnd=verdict.hwnd or None,
+                expected_cwds=verdict.search_dirs or None,
+            )
+        emit_security_audit_event(
+            source="PreEnterCommandGuard",
+            decision="ALLOW_ONCE_GRANTED",
+            rule_hits=verdict.rule_hits,
+            target_window=verdict.target_window,
+            target_file=verdict.target_file,
+            raw_command="",
+            reasons=["User authorized one-time execution via dialog"],
+            include_command=False,
+        )
         root.destroy()
 
     tk.Button(
@@ -905,13 +1217,16 @@ def _command_alert_worker():
         verdict = command_alert_queue.get()
         try:
             ts = time.strftime("%H:%M:%S")
+            cmd_disp = _safe_command_preview(verdict.raw_command, verdict.target_window)
+            ml_str = f"{verdict.ml_score * 100:.1f}%" if verdict.ml_score is not None else "N/A"
             print(f"\n[!] 🚨 [{ts}] PRE-ENTER COMMAND BLOCKED ({verdict.target_window})!", flush=True)
-            print(f"    ├─ Command   : {verdict.raw_command[:180]}", flush=True)
+            print(f"    ├─ Command   : {cmd_disp}", flush=True)
             if verdict.target_file:
-                print(f"    ├─ File AST  : {verdict.target_file}", flush=True)
-            if verdict.decoded_payloads:
-                print(f"    ├─ Decoded   : {verdict.decoded_payloads[0][:160]}", flush=True)
-            print(f"    ├─ ML Prob   : {verdict.probability * 100:.1f}% ({verdict.latency_ms:.2f}ms)", flush=True)
+                print(f"    ├─ Script    : {verdict.target_file} ({verdict.analysis_coverage})", flush=True)
+            if verdict.decoded_payloads and _audit_include_command_enabled():
+                print(f"    ├─ Decoded   : {sanitize_command_for_log(verdict.decoded_payloads[0], max_len=160)}", flush=True)
+            print(f"    ├─ Risk/ML   : Risk={verdict.heuristic_risk * 100:.1f}% | RawML={ml_str} | Latency={verdict.latency_ms:.2f}ms", flush=True)
+            print(f"    ├─ Rules     : {', '.join(verdict.rule_hits) or 'None'}", flush=True)
             print(f"    └─ Reason(s) : {'; '.join(verdict.reasons)}", flush=True)
 
             if verdict.target_window == "Windows Run (#32770)":
@@ -921,13 +1236,21 @@ def _command_alert_worker():
             except Exception:
                 pass
             desc_prefix = f"Script {os.path.basename(verdict.target_file)} blocked" if verdict.target_file else "Pre-ENTER blocked"
+            desc_detail = cmd_disp[:140] if _audit_include_command_enabled() else (verdict.analysis_coverage or "Pre-ENTER")
             send_alert_to_dashboard(
-                attack_desc=f"{desc_prefix} ({verdict.probability * 100:.0f}%): {verdict.raw_command[:140]}",
+                attack_desc=f"{desc_prefix} (Risk {verdict.heuristic_risk * 100:.0f}%): {desc_detail}",
                 speed_wpm=0,
                 name="Pre-ENTER Malicious Command / Script Blocked",
-                rule_id="RULE_003_PRE_ENTER_COMMAND_GUARD",
+                rule_id=",".join(verdict.rule_hits) or "RULE_003_PRE_ENTER_COMMAND_GUARD",
                 target=verdict.target_file or verdict.target_window or "Terminal",
                 action="ENTER SWALLOWED (NOT EXECUTED)",
+                latency_us=verdict.latency_ms * 1000.0,
+                decision=verdict.decision or verdict.action,
+                ml_score=verdict.ml_score,
+                heuristic_risk=verdict.heuristic_risk,
+                analysis_coverage=verdict.analysis_coverage,
+                pre_execution_prevented=bool(getattr(verdict, "pre_execution_prevented", True)),
+                prevention_stage=getattr(verdict, "prevention_stage", "PRE_EXECUTION_ENTER_SWALLOWED"),
             )
             if gui_prompts_enabled:
                 try:
@@ -979,6 +1302,17 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
     except Exception:
         pass
 
+    emit_security_audit_event(
+        source="HardwareTrustMonitor",
+        decision="QUARANTINE",
+        rule_hits=["RULE_002_UNTRUSTED_HARDWARE_DEVICE"],
+        heuristic_risk=0.95 if desc.device_kind == "KEYBOARD" else 0.70,
+        analysis_coverage="WIN32_RAWINPUT_PNP_ALLOWLIST",
+        target_window=desc.transport,
+        target_file=desc.instance_id,
+        reasons=[f"{desc.friendly_name} ({desc.vid_pid or 'N/A'}) status={status} mode={mode}"],
+    )
+
     send_alert_to_dashboard(
         attack_desc=f"Untrusted {desc.transport} {desc.device_kind} quarantined: {desc.friendly_name} ({desc.vid_pid or 'N/A'})",
         speed_wpm=0,
@@ -986,6 +1320,9 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
         rule_id="RULE_002_UNTRUSTED_HARDWARE_DEVICE",
         target=desc.instance_id,
         action=f"QUARANTINED ({mode})",
+        decision="QUARANTINE",
+        heuristic_risk=0.95 if desc.device_kind == "KEYBOARD" else 0.70,
+        analysis_coverage="WIN32_RAWINPUT_PNP_ALLOWLIST",
     )
 
     if gui_prompts_enabled:
@@ -1037,12 +1374,22 @@ def main():
         sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
-    command_guard = PreEnterCommandGuard(enable_file_guard=True)
-    # Dedicated worker-side guard avoids shared mutable state with WH_KEYBOARD_LL hook thread
-    process_command_guard = PreEnterCommandGuard(enable_file_guard=True)
+    shared_allow_broker = AllowOnceBroker(on_spawn_grace_armed=send_allow_once_arm_to_daemon)
+    command_guard = PreEnterCommandGuard(
+        enable_file_guard=True,
+        on_command_evaluated=_on_command_evaluated,
+        allow_once_broker=shared_allow_broker,
+        on_process_grace_armed=send_allow_once_arm_to_daemon,
+    )
+    # Dedicated worker-side guard avoids shared mutable state while sharing AllowOnceBroker
+    process_command_guard = PreEnterCommandGuard(
+        enable_file_guard=True,
+        allow_once_broker=shared_allow_broker,
+    )
     process_guard = WindowsProcessGuard(
         command_guard=process_command_guard,
         on_threat_killed=_on_rogue_process_killed,
+        on_threat_warn=_on_rogue_process_warn,
         poll_interval_sec=0.10,
     )
     trust_store = TrustedDeviceStore(args.store or get_default_trust_file())
@@ -1064,8 +1411,8 @@ def main():
 [*] Pre-ENTER Model: loaded={command_guard.classifier.loaded} ({len(command_guard.classifier.weights)} features)
 [*] Defense Layers:
     1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)
-    2. Pre-ENTER Command + Saved-Script AST Guard (Inline & Local .py/.ps1/.bat/.vbs)
-    3. Keystroke Burst Guard (<30ms inter-key latency + auto-repeat filter)
+    2. Pre-ENTER Command + Static Script Guard (Python AST; Regex Partial PS1/VBS/BAT)
+    3. Keystroke Burst Guard (<30ms median / alternating-cadence filter)
     4. 100ms PID-Diff Process WatchGuard (Decoded LOLBins + C2 Socket Trap)
     5. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit
     6. Authenticated Telemetry: http://localhost:5001/api/v1/event

@@ -28,12 +28,15 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import sys
+import threading
 import time
 from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 
 try:
+    from .allow_once import AllowOnceBroker
     from .file_capability_guard import (
         SavedFileCapabilityGuard,
         analyze_python_ast,
@@ -41,12 +44,18 @@ try:
         get_foreground_cwds,
     )
 except ImportError:
+    from allow_once import AllowOnceBroker
     from file_capability_guard import (
         SavedFileCapabilityGuard,
         analyze_python_ast,
         extract_script_targets,
         get_foreground_cwds,
     )
+
+try:
+    import psutil
+except ImportError:
+    psutil = None  # type: ignore
 
 IS_WINDOWS = sys.platform.startswith("win")
 
@@ -184,8 +193,12 @@ _NET_DISRUPTION_RE = re.compile(
     r"(?:\bnetsh\s+interface\s+set\s+interface\b.*?\bdisable\b|\bdisable-netadapter\b|\bnmcli\s+radio\s+wifi\s+off\b|\brfkill\s+block\b)",
     re.I,
 )
-_INPUT_HIJACK_PRANK_RE = re.compile(
-    r"(?:\[(?:system\.)?windows\.forms\.(?:cursor|sendkeys)\]|sendkeys\]?::send(?:wait)?\b|\b(?:setcursorpos|mouse_event|keybd_event|sendinput)\b|wscript\.shell.*?\.(?:sendkeys|run|exec|appactivate)\b)",
+_SYNTHETIC_INPUT_RE = re.compile(
+    r"(?:\[(?:system\.)?windows\.forms\.(?:cursor|sendkeys)\]|sendkeys\]?::send(?:wait)?\b|\b(?:setcursorpos|mouse_event|keybd_event|sendinput)\b|wscript\.shell.*?\.sendkeys\b)",
+    re.I | re.S,
+)
+_WSH_HIDDEN_OR_SHELL_RE = re.compile(
+    r"(?:wscript\.shell.*?\.(?:run|exec)\b[^\r\n;:]*,\s*0\b|wscript\.shell.*?\.(?:run|exec)\b[^\r\n;:]*\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?\s+/c|mshta(?:\.exe)?|certutil(?:\.exe)?|bitsadmin(?:\.exe)?|regsvr32(?:\.exe)?)\b|\bshell\.application\b.*?\.shellexecute\b[^\r\n;:]*(?:,\s*0\b|\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b))",
     re.I | re.S,
 )
 _WIN_EXPLOIT_PATH_RE = re.compile(r"(?:[a-z]:|\\)\\?\$mft(?:\\|$|\s)", re.I)
@@ -193,6 +206,133 @@ _MEDIA_LAUNCH_RE = re.compile(
     r"(?:microsoft\.windows\.camera:|ms-settings:(?:privacy-webcam|privacy-microphone|camera))",
     re.I,
 )
+_SENSITIVE_INPUT_RE = re.compile(
+    r"(?:--?(?:pass(?:word|wd|phrase)?|secret|token|api[-_]?key|auth)\s*(?:=|\s+)\S+|\b(?:password|passwd|secret|token|api_key|apikey|aws_secret_access_key|pwd)\s*=\s*\S+|authorization:\s*(?:bearer|basic)\s+\S+|convertto-securestring\b|-asplaintext\b|net\s+user\s+\S+\s+\S+|sshpass\s+-p\s+\S+|(?:^|[\s='\"`;,])(?:sk-[a-z0-9_\-*]{12,}|ghp_[a-z0-9_*]{16,}|aiza[0-9a-z\-_*]{16,}))",
+    re.I,
+)
+_SENSITIVE_WINDOW_RE = re.compile(
+    r"(?:password|passphrase|credential|user account control|sign in|log on|keepass|1password|bitwarden|lastpass|pin prompt|sudo password|ssh passphrase)",
+    re.I,
+)
+
+
+def get_foreground_process_ids(hwnd: int) -> List[int]:
+    """
+    Returns process IDs associated with the active terminal HWND (foreground process
+    plus active child shell tabs). Used only off the hook thread during Allow-Once scoping.
+    """
+    pids: List[int] = []
+    if not IS_WINDOWS or not hwnd:
+        return pids
+    pid_val = wintypes.DWORD(0)
+    _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+    root_pid = int(pid_val.value or 0)
+    if not root_pid:
+        return pids
+    pids.append(root_pid)
+    if psutil is None:
+        return pids
+    try:
+        proc = psutil.Process(root_pid)
+        for child in proc.children(recursive=True):
+            try:
+                cname = (child.name() or "").lower()
+                if cname in (
+                    "powershell.exe",
+                    "pwsh.exe",
+                    "cmd.exe",
+                    "bash.exe",
+                    "wsl.exe",
+                    "python.exe",
+                    "conhost.exe",
+                    "openconsole.exe",
+                ):
+                    cpid = int(child.pid)
+                    if cpid not in pids:
+                        pids.append(cpid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        pass
+    return pids
+
+
+def is_sensitive_terminal_context(raw_cmd: str, win_title: str = "") -> bool:
+    """Returns True when text or prompt hints interactive credential / token input."""
+    if win_title and _SENSITIVE_WINDOW_RE.search(win_title):
+        return True
+    if raw_cmd and _SENSITIVE_INPUT_RE.search(raw_cmd):
+        return True
+    return False
+
+
+def sanitize_command_for_log(raw_cmd: str, max_len: int = 180) -> str:
+    """Redacts secrets, passwords, and API/Bearer tokens before logging."""
+    txt = (raw_cmd or "").strip()
+    if not txt:
+        return ""
+    if not _SENSITIVE_INPUT_RE.search(txt):
+        return txt[:max_len] + ("..." if len(txt) > max_len else "")
+    txt = re.sub(
+        r"(--?(?:pass(?:word|wd|phrase)?|secret|token|api[-_]?key|auth)\s*(?:=|\s+))(\S+)",
+        r"\1[REDACTED]",
+        txt,
+        flags=re.I,
+    )
+    txt = re.sub(
+        r"(\b(?:password|passwd|secret|token|api_key|apikey|aws_secret_access_key|pwd)\s*=\s*)(\S+)",
+        r"\1[REDACTED]",
+        txt,
+        flags=re.I,
+    )
+    txt = re.sub(r"(authorization:\s*(?:bearer|basic)\s+)(\S+)", r"\1[REDACTED]", txt, flags=re.I)
+    txt = re.sub(r"(net\s+user\s+\S+\s+)(\S+)", r"\1[REDACTED]", txt, flags=re.I)
+    txt = re.sub(r"(sshpass\s+-p\s+)(\S+)", r"\1[REDACTED]", txt, flags=re.I)
+    txt = re.sub(r"(^|[\s='\"`;,])(sk-[A-Za-z0-9_\-*]{12,}|ghp_[A-Za-z0-9_*]{16,}|AIza[0-9A-Za-z\-_*]{16,})", r"\1[REDACTED_KEY]", txt)
+    txt = re.sub(r"(convertto-securestring\s+)['\"][^'\"]+['\"]", r"\1'[REDACTED]'", txt, flags=re.I)
+    return txt[:max_len] + ("..." if len(txt) > max_len else "")
+
+
+def _mask_secret_segment_in_place(buf: List[str], start: int, end: int, preserve_quotes: bool = True) -> None:
+    """Overwrites characters in `buf[start:end]` with `*` (1:1 length to keep cursor index exact)."""
+    for idx in range(start, end):
+        ch = buf[idx]
+        if preserve_quotes and idx in (start, end - 1) and ch in ("'", '"'):
+            continue
+        buf[idx] = "*"
+
+
+def _mask_streaming_secret_tail(buf: List[str]) -> bool:
+    """
+    Masks secret values directly inside the live typing buffer BEFORE VK_RETURN so plaintext
+    credentials are wiped immediately during typing while preserving command flags/options
+    and 1:1 cursor positions.
+    """
+    if not buf:
+        return False
+    txt = "".join(buf)
+    if not txt:
+        return False
+    masked = False
+
+    def _apply(pattern: str, group_idx: int = 2, preserve_quotes: bool = True) -> None:
+        nonlocal masked
+        for m in re.finditer(pattern, txt, flags=re.I):
+            s_idx, e_idx = m.span(group_idx)
+            if e_idx > s_idx:
+                seg = buf[s_idx:e_idx]
+                if any((c != "*" and not (preserve_quotes and c in ("'", '"'))) for c in seg):
+                    _mask_secret_segment_in_place(buf, s_idx, e_idx, preserve_quotes=preserve_quotes)
+                    masked = True
+
+    _apply(r"(--?(?:pass(?:word|wd|phrase)?|secret|token|api[-_]?key|auth)\s*(?:=|\s+))([^\s]+)", 2, True)
+    _apply(r"(\b(?:password|passwd|secret|token|api_key|apikey|aws_secret_access_key|pwd)\s*=\s*)([^\s]+)", 2, True)
+    _apply(r"(\bauthorization:\s*(?:bearer|basic)\s+)([^\s'\"]+)", 2, False)
+    _apply(r"(\bconvertto-securestring\s+['\"])([^'\"]+)", 2, False)
+    _apply(r"(\bsshpass\s+-p\s+)(\S+)", 2, True)
+    _apply(r"(\bnet\s+user\s+(?!/)[^\s]+\s+(?!/))(\S+)", 2, True)
+    _apply(r"(?:^|[\s='\"`;,])((?:sk-|ghp_|aiza))([A-Za-z0-9_\-*]{12,}|[A-Za-z0-9_*]{16,}|[0-9A-Za-z\-_*]{16,})", 2, False)
+    return masked
 
 
 def _try_decode_base64_blob(blob: str) -> Optional[str]:
@@ -286,38 +426,45 @@ def _extract_inline_python_code(raw_cmd: str) -> Optional[str]:
     return None
 
 
-def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str]) -> List[str]:
-    """Returns unambiguous high-risk BadUSB / terminal attack indicators."""
-    reasons: List[str] = []
+def detect_critical_pattern_details(combined_text: str, raw_cmd: str, decoded: List[str]) -> List[Tuple[str, str]]:
+    """Returns `(rule_id, description)` tuples for unambiguous terminal attack indicators."""
+    findings: List[Tuple[str, str]] = []
     target = combined_text
     if _STEALTH_PS_RE.search(target):
-        reasons.append("Stealth hidden PowerShell / bypass launcher")
+        findings.append(("RULE_STEALTH_PS", "Stealth hidden PowerShell / bypass launcher"))
     if _DL_SRC_RE.search(target) and _EXEC_SINK_RE.search(target):
-        reasons.append("Download-and-execute cradle (irm/iwr/curl/certutil + iex/shell)")
+        findings.append(("RULE_DOWNLOAD_EXEC", "Download-and-execute cradle (irm/iwr/curl/certutil + iex/shell)"))
     if _MSHTA_LOLBIN_RE.search(target):
-        reasons.append("Living-off-the-land script proxy (mshta/regsvr32/wmic/python-dl/curl-drop)")
+        findings.append(("RULE_LOLBIN_PROXY", "Living-off-the-land script proxy (mshta/regsvr32/wmic/python-dl/curl-drop)"))
     if _PS_OBF_BYPASS_RE.search(target):
-        reasons.append("Obfuscated interpreter payload (Invoke-Obfuscation / DOSfuscation)")
+        findings.append(("RULE_OBFUSCATION_STUNT", "Obfuscated interpreter payload (Invoke-Obfuscation / DOSfuscation)"))
     if _DEFENDER_TAMPER_RE.search(target):
-        reasons.append("Security / Defender / Firewall / ShadowCopy tampering")
+        findings.append(("RULE_DEFENSE_TAMPER", "Security / Defender / Firewall / ShadowCopy tampering"))
     if _CRED_EXFIL_RE.search(target):
-        reasons.append("Credential / WiFi key dump or webhook exfiltration")
+        findings.append(("RULE_CRED_EXFIL", "Credential / WiFi key dump or webhook exfiltration"))
     if _REVSHELL_RE.search(target):
-        reasons.append("Reverse shell / socket redirect one-liner")
+        findings.append(("RULE_REVERSE_SHELL", "Reverse shell / socket redirect one-liner"))
     if _PERSIST_RE.search(target):
-        reasons.append("Persistence / shell profile hijack (Scheduled Task / Run key / .bashrc/.zshrc/$PROFILE)")
+        findings.append(("RULE_PERSISTENCE", "Persistence / shell profile hijack (Scheduled Task / Run key / .bashrc/.zshrc/$PROFILE)"))
     if _NET_DISRUPTION_RE.search(target):
-        reasons.append("Unauthorized network / Wi-Fi adapter disruption")
-    if _INPUT_HIJACK_PRANK_RE.search(target):
-        reasons.append("Synthetic mouse/keyboard hijack or prank injection API")
+        findings.append(("RULE_NET_DISRUPTION", "Unauthorized network / Wi-Fi adapter disruption"))
+    if _SYNTHETIC_INPUT_RE.search(target):
+        findings.append(("RULE_SYNTHETIC_INPUT", "Synthetic mouse/keyboard input spoofing API"))
+    if _WSH_HIDDEN_OR_SHELL_RE.search(target):
+        findings.append(("RULE_WSH_HIDDEN_SHELL", "WScript.Shell hidden or shell command execution"))
     if _WIN_EXPLOIT_PATH_RE.search(target):
-        reasons.append("Windows NTFS $MFT kernel crash exploit path")
+        findings.append(("RULE_NTFS_MFT_EXPLOIT", "Windows NTFS $MFT kernel crash exploit path"))
     if _MEDIA_LAUNCH_RE.search(target):
-        reasons.append("Unauthorized Windows Camera / Mic hardware URI invocation")
+        findings.append(("RULE_MEDIA_URI", "Unauthorized Windows Camera / Mic hardware URI invocation"))
     if decoded and (_DL_SRC_RE.search(" ".join(decoded).lower()) or _EXEC_SINK_RE.search(" ".join(decoded).lower()) or _REVSHELL_RE.search(" ".join(decoded).lower())):
-        if "Base64-encoded malicious payload" not in reasons:
-            reasons.append("Base64-encoded malicious payload")
-    return reasons
+        if not any(rid == "RULE_B64_MALICIOUS" for rid, _ in findings):
+            findings.append(("RULE_B64_MALICIOUS", "Base64-encoded malicious payload"))
+    return findings
+
+
+def detect_critical_patterns(combined_text: str, raw_cmd: str, decoded: List[str]) -> List[str]:
+    """Returns unambiguous high-risk BadUSB / terminal attack indicator descriptions."""
+    return [desc for _, desc in detect_critical_pattern_details(combined_text, raw_cmd, decoded)]
 
 
 def extract_features(
@@ -436,16 +583,34 @@ class CommandClassifier:
 
 @dataclass
 class CommandVerdict:
-    action: str  # "ALLOW" | "BLOCK"
-    probability: float
+    action: str  # "ALLOW" | "WARN" | "BLOCK"
+    probability: float  # Heuristic/composite score for caller compatibility (NOT calibrated probability)
     raw_command: str
     decoded_payloads: List[str] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
+    rule_hits: List[str] = field(default_factory=list)
+    ml_score: Optional[float] = None
+    heuristic_risk: float = 0.0
+    decision: str = ""
+    analysis_coverage: str = "CLI_REGEX_AND_UNCALIBRATED_ML"
+    analysis_completeness: str = "COMPLETE"  # COMPLETE | PARTIAL | DEFERRED | UNSUPPORTED
+    verified_safe: bool = False
+    pre_execution_prevented: bool = False
+    prevention_stage: str = "NONE"  # PRE_EXECUTION_ENTER_SWALLOWED | POST_SPAWN_PROCESS_TERMINATION | NONE
+    redacted_command: str = ""
     win_r_macro: bool = False
     robotic_timing: bool = False
     target_window: str = ""
     latency_ms: float = 0.0
     target_file: str = ""
+    hwnd: int = 0
+    search_dirs: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.decision:
+            self.decision = self.action
+        if not self.redacted_command and self.raw_command:
+            self.redacted_command = sanitize_command_for_log(self.raw_command)
 
 
 def _vk_to_char(vk: int, shift_down: bool, caps_on: bool) -> Optional[str]:
@@ -527,6 +692,10 @@ class ForegroundContextTracker:
     def __init__(self, cache_ttl: float = 0.4):
         self.cache_ttl = cache_ttl
         self._cache: Dict[int, Tuple[bool, str, float]] = {}
+        self._sensitive_hwnds: Set[int] = set()
+
+    def is_sensitive_hwnd(self, hwnd: int) -> bool:
+        return bool(hwnd and hwnd in self._sensitive_hwnds)
 
     def get_active_terminal(self, now: Optional[float] = None) -> Tuple[int, bool, str]:
         if not IS_WINDOWS:
@@ -543,11 +712,15 @@ class ForegroundContextTracker:
         cls_buf = ctypes.create_unicode_buffer(128)
         _u32.GetClassNameW(hwnd, cls_buf, 128)
         cls_name = cls_buf.value
+        title_buf = ctypes.create_unicode_buffer(160)
+        _u32.GetWindowTextW(hwnd, title_buf, 160)
+        title = title_buf.value.strip()
+        if title and _SENSITIVE_WINDOW_RE.search(title):
+            self._sensitive_hwnds.add(hwnd)
+        else:
+            self._sensitive_hwnds.discard(hwnd)
 
         if cls_name == "#32770":
-            title_buf = ctypes.create_unicode_buffer(128)
-            _u32.GetWindowTextW(hwnd, title_buf, 128)
-            title = title_buf.value.strip()
             is_run = title.lower() == "run" or title.lower().endswith(" run")
             res = (is_run, "Windows Run (#32770)" if is_run else "")
         elif cls_name in TERMINAL_WINDOW_CLASSES:
@@ -571,6 +744,7 @@ class ForegroundContextTracker:
 
         if len(self._cache) > 64:
             self._cache.clear()
+            self._sensitive_hwnds.clear()
         self._cache[hwnd] = (res[0], res[1], ts)
         return hwnd, res[0], res[1]
 
@@ -586,16 +760,25 @@ class PreEnterCommandGuard:
         model_path: Optional[str] = None,
         context_tracker: Optional[ForegroundContextTracker] = None,
         on_blocked_command: Optional[Callable[[CommandVerdict], None]] = None,
+        on_command_evaluated: Optional[Callable[[CommandVerdict], None]] = None,
         enable_file_guard: bool = True,
+        allow_once_broker: Optional[AllowOnceBroker] = None,
+        on_process_grace_armed: Optional[Callable[[Dict[str, object]], None]] = None,
     ):
         self.classifier = CommandClassifier(model_path)
         self.context_tracker = context_tracker or ForegroundContextTracker()
         self.on_blocked_command = on_blocked_command
+        self.on_command_evaluated = on_command_evaluated
         self.file_guard: Optional[SavedFileCapabilityGuard] = (
             SavedFileCapabilityGuard(command_evaluator=self._evaluate_inline_line)
             if enable_file_guard
             else None
         )
+        self.allow_once_broker: AllowOnceBroker = allow_once_broker or AllowOnceBroker(
+            on_spawn_grace_armed=on_process_grace_armed,
+        )
+        if allow_once_broker is not None and on_process_grace_armed is not None:
+            self.allow_once_broker.on_spawn_grace_armed = on_process_grace_armed
 
         self._buffer: List[str] = []
         self._cursor: int = 0
@@ -603,23 +786,109 @@ class PreEnterCommandGuard:
         self._last_hwnd: int = 0
         self._last_key_ts: float = 0.0
         self._last_win_r_ts: float = 0.0
-        self._allow_once_hashes: Set[str] = set()
         self._cwd_hints: Dict[int, str] = {}
+        self._async_cwd_cache: Dict[int, List[str]] = {}
+        self._last_cwd_probe_ts: Dict[int, float] = {}
+        self._prewarm_queue: Optional[queue.Queue] = None
+        self._prewarm_started: bool = False
+        self._last_blocked_targets: Dict[str, str] = {}
+        self._last_blocked_meta: Dict[str, Tuple[str, int, Tuple[str, ...]]] = {}
         self._pending_blocked_cmd: Dict[int, str] = {}
         self._history_by_hwnd: Dict[int, List[str]] = {}
+        self._history_ts_by_hwnd: Dict[int, List[float]] = {}
         self._hist_pos_by_hwnd: Dict[int, int] = {}
+        self.MAX_HISTORY_PER_HWND: int = 3
+        self.HISTORY_TTL_SEC: float = 120.0
 
-    def _push_history(self, hwnd: int, cmd: str) -> None:
+    def _ensure_prewarm_worker(self) -> None:
+        if self._prewarm_started:
+            return
+        self._prewarm_started = True
+        self._prewarm_queue = queue.Queue(maxsize=32)
+
+        def _worker() -> None:
+            assert self._prewarm_queue is not None
+            while True:
+                hwnd_item, partial_cmd = self._prewarm_queue.get()
+                try:
+                    if hwnd_item:
+                        cwds = get_foreground_cwds(hwnd_item)
+                        if cwds:
+                            self._async_cwd_cache[hwnd_item] = cwds
+                    if partial_cmd and self.file_guard is not None:
+                        dirs = list(self._async_cwd_cache.get(hwnd_item, []))
+                        hint = self._cwd_hints.get(hwnd_item)
+                        if hint and hint not in dirs:
+                            dirs.insert(0, hint)
+                        self.file_guard.inspect_command_files(partial_cmd, search_dirs=dirs)
+                except Exception:
+                    pass
+                finally:
+                    self._prewarm_queue.task_done()
+
+        threading.Thread(target=_worker, daemon=True, name="spectre-cmd-prewarm").start()
+
+    def _schedule_prewarm(self, hwnd: int, partial_cmd: str = "") -> None:
+        if not IS_WINDOWS or not hwnd:
+            return
+        self._ensure_prewarm_worker()
+        if self._prewarm_queue is None:
+            return
+        try:
+            self._prewarm_queue.put_nowait((hwnd, partial_cmd))
+        except queue.Full:
+            pass
+
+    def _prune_expired_history(self, hwnd: int, now: float) -> None:
+        hist = self._history_by_hwnd.get(hwnd)
+        ts_list = self._history_ts_by_hwnd.get(hwnd)
+        if not hist or not ts_list or len(hist) != len(ts_list):
+            if hwnd in self._history_by_hwnd and not hist:
+                self._history_by_hwnd.pop(hwnd, None)
+                self._history_ts_by_hwnd.pop(hwnd, None)
+                self._hist_pos_by_hwnd.pop(hwnd, None)
+            return
+        kept_cmds: List[str] = []
+        kept_ts: List[float] = []
+        cutoff = float(now) - self.HISTORY_TTL_SEC
+        for cmd_item, item_ts in zip(hist, ts_list):
+            if item_ts >= cutoff and not is_sensitive_terminal_context(cmd_item):
+                kept_cmds.append(cmd_item)
+                kept_ts.append(item_ts)
+        if kept_cmds:
+            self._history_by_hwnd[hwnd] = kept_cmds[-self.MAX_HISTORY_PER_HWND :]
+            self._history_ts_by_hwnd[hwnd] = kept_ts[-self.MAX_HISTORY_PER_HWND :]
+            self._hist_pos_by_hwnd[hwnd] = len(self._history_by_hwnd[hwnd])
+        else:
+            self._history_by_hwnd.pop(hwnd, None)
+            self._history_ts_by_hwnd.pop(hwnd, None)
+            self._hist_pos_by_hwnd.pop(hwnd, None)
+
+    def _push_history(self, hwnd: int, cmd: str, win_title: str = "", now: Optional[float] = None) -> None:
+        ts = now if now is not None else time.monotonic()
+        if is_sensitive_terminal_context(cmd, win_title):
+            self._pending_blocked_cmd.pop(hwnd, None)
+            return
+        self._prune_expired_history(hwnd, ts)
+        if len(self._history_by_hwnd) > 8 and hwnd not in self._history_by_hwnd:
+            self._history_by_hwnd.clear()
+            self._history_ts_by_hwnd.clear()
+            self._hist_pos_by_hwnd.clear()
         hist = self._history_by_hwnd.setdefault(hwnd, [])
+        ts_list = self._history_ts_by_hwnd.setdefault(hwnd, [])
         if not hist or hist[-1] != cmd:
             hist.append(cmd)
-            if len(hist) > 30:
+            ts_list.append(ts)
+            while len(hist) > self.MAX_HISTORY_PER_HWND:
                 del hist[0]
+                del ts_list[0]
+        else:
+            ts_list[-1] = ts
         self._hist_pos_by_hwnd[hwnd] = len(hist)
 
     def _evaluate_inline_line(self, line: str) -> Tuple[str, float, List[str]]:
         v = self.evaluate_command(line, check_files=False, allow_ml_only=False)
-        return v.action, v.probability, v.reasons
+        return v.action, v.heuristic_risk, v.reasons
 
     def _track_cd_command(self, hwnd: int, cmd: str) -> None:
         m = re.match(
@@ -648,14 +917,22 @@ class PreEnterCommandGuard:
                 self._cwd_hints.clear()
             self._cwd_hints[hwnd] = expanded
 
-    def _resolve_search_dirs(self, hwnd: int, cwd_candidates: Optional[List[str]]) -> List[str]:
+    def _resolve_search_dirs(
+        self,
+        hwnd: int,
+        cwd_candidates: Optional[List[str]],
+        allow_blocking_peb: bool = True,
+    ) -> List[str]:
         dirs: List[str] = []
         if cwd_candidates:
             dirs.extend(cwd_candidates)
         hint = self._cwd_hints.get(hwnd)
         if hint and hint not in dirs:
             dirs.append(hint)
-        if cwd_candidates is None and hwnd:
+        for d in self._async_cwd_cache.get(hwnd, []):
+            if d and d not in dirs:
+                dirs.append(d)
+        if cwd_candidates is None and hwnd and allow_blocking_peb:
             for d in get_foreground_cwds(hwnd):
                 if d and d not in dirs:
                     dirs.append(d)
@@ -666,12 +943,46 @@ class PreEnterCommandGuard:
         norm = re.sub(r"\s+", " ", (cmd or "").strip().lower())
         return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()
 
-    def allow_once(self, cmd: str) -> None:
-        h = self._cmd_hash(cmd)
-        self._allow_once_hashes.add(h)
+    def allow_once(
+        self,
+        cmd: str,
+        target_file: str = "",
+        expected_hwnd: Optional[int] = None,
+        expected_cwds: Optional[List[str]] = None,
+        expected_ppids: Optional[List[int]] = None,
+    ) -> None:
+        cmd_h = self._cmd_hash(cmd)
+        meta_tf, meta_hwnd, meta_dirs = self._last_blocked_meta.get(cmd_h, ("", 0, ()))
+        resolved_tf = target_file or meta_tf or self._last_blocked_targets.get(cmd_h, "")
+        resolved_hwnd = int(meta_hwnd if expected_hwnd is None else expected_hwnd)
+        if expected_cwds is not None:
+            resolved_cwds: Optional[List[str]] = list(expected_cwds)
+        elif meta_dirs:
+            resolved_cwds = list(meta_dirs)
+        elif IS_WINDOWS and resolved_hwnd:
+            resolved_cwds = self._resolve_search_dirs(resolved_hwnd, None, allow_blocking_peb=True)
+        else:
+            resolved_cwds = None
+
+        if expected_ppids is not None:
+            resolved_ppids: Optional[List[int]] = list(expected_ppids)
+        elif IS_WINDOWS and resolved_hwnd:
+            live_pids = get_foreground_process_ids(resolved_hwnd)
+            resolved_ppids = live_pids or None
+        else:
+            resolved_ppids = None
+
+        self.allow_once_broker.grant(
+            cmd,
+            target_file=resolved_tf,
+            expected_hwnd=resolved_hwnd,
+            expected_cwds=resolved_cwds,
+            expected_ppids=resolved_ppids,
+        )
 
     def clear_buffer(self) -> None:
-        self._buffer.clear()
+        if self._buffer:
+            self._buffer[:] = []
         self._cursor = 0
         self._dts.clear()
 
@@ -713,83 +1024,203 @@ class PreEnterCommandGuard:
         check_files: bool = True,
         hwnd: int = 0,
         allow_ml_only: bool = True,
+        allow_blocking_peb: bool = True,
     ) -> CommandVerdict:
         t0 = time.perf_counter()
         cmd = (raw_cmd or "").strip()
         if not cmd:
-            return CommandVerdict("ALLOW", 0.0, raw_cmd, latency_ms=0.0)
+            return CommandVerdict("ALLOW", 0.0, raw_cmd, ml_score=0.0, heuristic_risk=0.0, latency_ms=0.0)
 
-        h = self._cmd_hash(cmd)
-        if h in self._allow_once_hashes:
-            self._allow_once_hashes.discard(h)
-            return CommandVerdict(
-                action="ALLOW",
-                probability=0.0,
-                raw_command=cmd,
-                reasons=["Explicit user Allow-Once override"],
-                target_window=target_window,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+        redacted = sanitize_command_for_log(cmd)
+        script_targets = extract_script_targets(cmd) if (check_files and self.file_guard is not None) else []
+        target_hint = ""
+        search_dirs: List[str] = []
+        if self.allow_once_broker.has_any_pre_enter():
+            if script_targets and self.file_guard is not None:
+                search_dirs = self._resolve_search_dirs(hwnd, cwd_candidates, allow_blocking_peb=allow_blocking_peb)
+                for _, t_cand in script_targets:
+                    resolved_t = self.file_guard.resolve_path(t_cand, raw_cmd=cmd, search_dirs=search_dirs)
+                    if resolved_t:
+                        target_hint = resolved_t
+                        break
+            if self.allow_once_broker.consume_pre_enter(cmd, target_file=target_hint, hwnd=hwnd):
+                return CommandVerdict(
+                    action="ALLOW",
+                    probability=0.0,
+                    raw_command=cmd,
+                    redacted_command=redacted,
+                    reasons=["Explicit user Allow-Once override"],
+                    rule_hits=["ALLOW_ONCE_OVERRIDE"],
+                    ml_score=None,
+                    heuristic_risk=0.0,
+                    decision="ALLOW",
+                    analysis_coverage="USER_OVERRIDE",
+                    target_window=target_window,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    target_file=target_hint,
+                    hwnd=int(hwnd or 0),
+                    search_dirs=list(search_dirs),
+                )
 
         combined, decoded = normalize_and_decode_command(cmd)
-        critical_reasons = detect_critical_patterns(combined, cmd, decoded)
-        feats = extract_features(
-            combined,
-            decoded_count=len(decoded),
-            win_r_recent=False,
-            robotic_timing=False,
-        )
-        prob = self.classifier.predict_proba(feats)
+        crit_details = detect_critical_pattern_details(combined, cmd, decoded)
+        rule_hits = [rid for rid, _ in crit_details]
+        critical_reasons = [desc for _, desc in crit_details]
 
+        # Inspect local script targets when present so file content verdict takes precedence over
+        # raw CLI path characters unless critical patterns already matched on the wrapper command.
+        target_file = ""
+        file_verdict = None
+        inline_py_res = None
+        if check_files and self.file_guard is not None:
+            inline_py = _extract_inline_python_code(cmd)
+            if inline_py:
+                inline_py_res = analyze_python_ast(inline_py, file_path="<python -c>")
+            if script_targets:
+                if not search_dirs:
+                    search_dirs = self._resolve_search_dirs(hwnd, cwd_candidates, allow_blocking_peb=allow_blocking_peb)
+                file_verdict = self.file_guard.inspect_command_files(
+                    cmd,
+                    search_dirs=search_dirs,
+                    nonblocking_ps_worker=not allow_blocking_peb,
+                )
+
+        if (inline_py_res is not None and inline_py_res.action == "BLOCK"):
+            pass
         action = "ALLOW"
         reasons = list(critical_reasons)
+        coverage = "CLI_DETERMINISTIC_RULES" if critical_reasons else "CLI_REGEX_AND_UNCALIBRATED_ML"
+        completeness = "COMPLETE"
+        verified_safe = False
+        ml_reported: Optional[float] = None
+        raw_ml = 0.0
         ml_thresh = self.classifier.threshold
+        if not critical_reasons and (file_verdict is None and (inline_py_res is None or inline_py_res.action != "BLOCK")):
+            feats = extract_features(
+                combined,
+                decoded_count=len(decoded),
+                win_r_recent=False,
+                robotic_timing=False,
+            )
+            raw_ml = float(self.classifier.predict_proba(feats))
+            ml_reported = raw_ml
 
         if critical_reasons:
             action = "BLOCK"
-        elif allow_ml_only and prob >= ml_thresh:
+            heuristic_risk = min(0.99, 0.80 + 0.06 * len(critical_reasons))
+        elif inline_py_res is not None and inline_py_res.action == "BLOCK":
             action = "BLOCK"
-            reasons.append(f"Payload Studio classifier match ({prob * 100:.0f}% confidence)")
-        elif allow_ml_only and (win_r_macro or robotic_timing) and prob >= 0.62 and len(cmd) >= 18:
+            reasons = list(inline_py_res.reasons)
+            rule_hits.extend(inline_py_res.rule_hits)
+            heuristic_risk = inline_py_res.heuristic_risk
+            coverage = inline_py_res.analysis_coverage
+            completeness = getattr(inline_py_res, "analysis_completeness", "COMPLETE")
+            ml_reported = None
+        elif inline_py_res is not None and inline_py_res.action == "WARN":
+            action = "WARN"
+            reasons = list(inline_py_res.reasons)
+            rule_hits.extend(inline_py_res.rule_hits)
+            heuristic_risk = inline_py_res.heuristic_risk
+            coverage = inline_py_res.analysis_coverage
+            completeness = getattr(inline_py_res, "analysis_completeness", "PARTIAL")
+            ml_reported = None
+        elif file_verdict is not None and file_verdict.action == "BLOCK":
             action = "BLOCK"
+            target_file = file_verdict.file_path
+            reasons = list(file_verdict.reasons)
+            rule_hits.extend(file_verdict.rule_hits)
+            heuristic_risk = file_verdict.heuristic_risk
+            coverage = file_verdict.analysis_coverage
+            completeness = getattr(file_verdict, "analysis_completeness", "COMPLETE")
+            ml_reported = None
+        elif file_verdict is not None and file_verdict.action == "ALLOW":
+            # Existing local script inspected and returned ALLOW with clean wrapper args
+            target_file = file_verdict.file_path
+            rule_hits.extend(file_verdict.rule_hits)
+            heuristic_risk = file_verdict.heuristic_risk
+            coverage = file_verdict.analysis_coverage
+            completeness = getattr(file_verdict, "analysis_completeness", "COMPLETE")
+            if completeness != "COMPLETE":
+                action = "WARN"
+                reasons.append("Static analysis incomplete; cannot mark verified safe")
+            else:
+                verified_safe = bool(getattr(file_verdict, "verified_safe", True))
+            ml_reported = None
+        elif file_verdict is not None and file_verdict.action == "WARN":
+            action = "WARN"
+            target_file = file_verdict.file_path
+            reasons = list(file_verdict.reasons)
+            rule_hits.extend(file_verdict.rule_hits)
+            heuristic_risk = file_verdict.heuristic_risk
+            coverage = file_verdict.analysis_coverage
+            completeness = getattr(file_verdict, "analysis_completeness", "PARTIAL")
+            ml_reported = None
+        elif allow_ml_only and raw_ml >= ml_thresh:
+            action = "BLOCK"
+            heuristic_risk = raw_ml
+            reasons.append(f"CLI command classifier flag (uncalibrated score {raw_ml * 100:.0f}%)")
+            rule_hits.append("ML_CLI_THRESHOLD")
+        elif allow_ml_only and (win_r_macro or robotic_timing) and raw_ml >= 0.62 and len(cmd) >= 18:
+            action = "BLOCK"
+            heuristic_risk = min(0.95, raw_ml + 0.10)
             reasons.append(
-                f"Suspicious command ({prob * 100:.0f}%) with {'Win+R macro' if win_r_macro else 'automated cadence'}"
+                f"Suspicious CLI command ({raw_ml * 100:.0f}%) with {'Win+R launcher' if win_r_macro else 'automated cadence'}"
             )
+            rule_hits.append("ML_CLI_CONTEXT_THRESHOLD")
+        else:
+            heuristic_risk = raw_ml * 0.5 if raw_ml < 0.62 else raw_ml * 0.7
+            if inline_py_res is not None:
+                completeness = getattr(inline_py_res, "analysis_completeness", "COMPLETE")
+                verified_safe = (completeness == "COMPLETE" and action == "ALLOW")
+            else:
+                verified_safe = (action == "ALLOW" and completeness == "COMPLETE")
+
+        if completeness != "COMPLETE":
+            verified_safe = False
+            if action == "ALLOW":
+                action = "WARN"
+                reasons.append("Incomplete static analysis promoted from ALLOW to WARN")
 
         if win_r_macro and action == "BLOCK":
-            reasons.append("Preceded by Win+R launcher shortcut")
+            reasons.append("Preceded by Win+R launcher hotkey")
         if robotic_timing and action == "BLOCK":
             reasons.append("Automated keystroke pacing detected")
-
-        target_file = ""
-        if action == "ALLOW" and check_files and self.file_guard is not None:
-            inline_py = _extract_inline_python_code(cmd)
-            if inline_py:
-                inline_res = analyze_python_ast(inline_py, file_path="<python -c>")
-                if inline_res.action == "BLOCK":
-                    action = "BLOCK"
-                    prob = max(prob, inline_res.probability)
-                    reasons = list(inline_res.reasons)
-            if action == "ALLOW" and extract_script_targets(cmd):
-                search_dirs = self._resolve_search_dirs(hwnd, cwd_candidates)
-                file_verdict = self.file_guard.inspect_command_files(cmd, search_dirs=search_dirs)
-                if file_verdict is not None and file_verdict.action == "BLOCK":
-                    action = "BLOCK"
-                    target_file = file_verdict.file_path
-                    prob = max(prob, file_verdict.probability)
-                    reasons = list(file_verdict.reasons)
+        if action == "BLOCK":
+            if len(self._last_blocked_meta) > 128:
+                self._last_blocked_meta.clear()
+            self._last_blocked_meta[self._cmd_hash(cmd)] = (
+                target_file,
+                int(hwnd or 0),
+                tuple(search_dirs),
+            )
+            if target_file:
+                if len(self._last_blocked_targets) > 128:
+                    self._last_blocked_targets.clear()
+                self._last_blocked_targets[self._cmd_hash(cmd)] = target_file
 
         return CommandVerdict(
             action=action,
-            probability=prob,
+            probability=heuristic_risk,
             raw_command=cmd,
             decoded_payloads=decoded,
             reasons=reasons,
+            rule_hits=sorted(set(rule_hits)),
+            ml_score=ml_reported,
+            heuristic_risk=heuristic_risk,
+            decision=action,
+            analysis_coverage=coverage,
+            analysis_completeness=completeness,
+            verified_safe=verified_safe,
+            pre_execution_prevented=False,
+            prevention_stage="NONE",
+            redacted_command=redacted,
             win_r_macro=win_r_macro,
             robotic_timing=robotic_timing,
             target_window=target_window,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             target_file=target_file,
+            hwnd=int(hwnd or 0),
+            search_dirs=list(search_dirs),
         )
 
     def handle_key_down(
@@ -830,10 +1261,27 @@ class PreEnterCommandGuard:
             self._last_key_ts = 0.0
             return None
 
+        if is_sensitive_terminal_context("", win_label) or self.context_tracker.is_sensitive_hwnd(hwnd):
+            self.clear_buffer()
+            self._pending_blocked_cmd.pop(hwnd, None)
+            self._history_by_hwnd.pop(hwnd, None)
+            self._history_ts_by_hwnd.pop(hwnd, None)
+            self._hist_pos_by_hwnd.pop(hwnd, None)
+            self._last_hwnd = hwnd
+            self._last_key_ts = 0.0
+            return None
+
+        self._prune_expired_history(hwnd, ts)
+
         if hwnd != self._last_hwnd:
             self.clear_buffer()
             self._last_hwnd = hwnd
             self._last_key_ts = 0.0
+            if context_override is None:
+                self._schedule_prewarm(hwnd, "")
+        elif context_override is None and hwnd and (ts - self._last_cwd_probe_ts.get(hwnd, 0.0)) > 1.5:
+            self._last_cwd_probe_ts[hwnd] = ts
+            self._schedule_prewarm(hwnd, "")
 
         # Allow multi-minute DuckyScript DELAY pauses inside the same focused window
         if self._last_key_ts and (ts - self._last_key_ts) > 180.0:
@@ -871,17 +1319,25 @@ class PreEnterCommandGuard:
                                 target_window=win_label,
                                 cwd_candidates=cwd_candidates,
                                 hwnd=hwnd,
+                                allow_blocking_peb=False,
                             )
                             if verdict.action == "BLOCK":
+                                verdict.pre_execution_prevented = True
+                                verdict.prevention_stage = "PRE_EXECUTION_ENTER_SWALLOWED"
                                 self.clear_buffer()
+                                if self.on_command_evaluated:
+                                    self.on_command_evaluated(verdict)
                                 if self.on_blocked_command:
                                     self.on_blocked_command(verdict)
                                 return verdict
+                            if self.on_command_evaluated and verdict.action == "WARN":
+                                self.on_command_evaluated(verdict)
                         # Tail line stays buffered if user continues editing
                         if not pasted.endswith(("\n", "\r")):
                             tail = lines[-1]
                             self._buffer = list(tail[:16384])
                             self._cursor = len(self._buffer)
+                            _mask_streaming_secret_tail(self._buffer)
                         else:
                             self.clear_buffer()
                 else:
@@ -891,6 +1347,7 @@ class PreEnterCommandGuard:
                         if ch >= " ":
                             self._buffer.insert(self._cursor, ch)
                             self._cursor += 1
+                    _mask_streaming_secret_tail(self._buffer)
             return None
 
         if not is_autorepeat and self._last_key_ts > 0.0:
@@ -909,7 +1366,7 @@ class PreEnterCommandGuard:
             self.clear_buffer()
             if not cmd:
                 return None
-            self._push_history(hwnd, cmd)
+            self._push_history(hwnd, cmd, win_label, now=ts)
             verdict = self.evaluate_command(
                 cmd,
                 win_r_macro=win_r_recent,
@@ -917,12 +1374,20 @@ class PreEnterCommandGuard:
                 target_window=win_label,
                 cwd_candidates=cwd_candidates,
                 hwnd=hwnd,
+                allow_blocking_peb=False,
             )
+            if verdict.action == "BLOCK":
+                verdict.pre_execution_prevented = True
+                verdict.prevention_stage = "PRE_EXECUTION_ENTER_SWALLOWED"
             if verdict.action == "ALLOW":
                 self._pending_blocked_cmd.pop(hwnd, None)
                 self._track_cd_command(hwnd, cmd)
-            else:
+            elif verdict.action == "BLOCK" and not is_sensitive_terminal_context(cmd):
                 self._pending_blocked_cmd[hwnd] = cmd
+            else:
+                self._pending_blocked_cmd.pop(hwnd, None)
+            if self.on_command_evaluated:
+                self.on_command_evaluated(verdict)
             if verdict.action == "BLOCK" and self.on_blocked_command:
                 self.on_blocked_command(verdict)
             return verdict
@@ -992,4 +1457,9 @@ class PreEnterCommandGuard:
             self._pending_blocked_cmd.pop(hwnd, None)
             self._buffer.insert(self._cursor, ch)
             self._cursor += 1
+            _mask_streaming_secret_tail(self._buffer)
+            if context_override is None and ch in (" ", "\t", '"', "'") and len(self._buffer) >= 5:
+                partial = "".join(self._buffer).strip()
+                if any(ext in partial.lower() for ext in (".py", ".ps1", ".vbs", ".bat", ".cmd", ".sh")):
+                    self._schedule_prewarm(hwnd, partial)
         return None
