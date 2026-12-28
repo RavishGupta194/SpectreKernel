@@ -28,6 +28,8 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
+import math
 import os
 import threading
 import time
@@ -127,14 +129,21 @@ INTERPRETER_NET_IMAGES = TARGET_SHELL_IMAGES | frozenset(
     }
 )
 
-# Spectre's own runtime log filenames / volatile IDE lock extensions excluded to prevent feedback loops
-_SELF_LOG_PATH_TOKENS = (
-    "\\logs\\security_events.jsonl",
-    "\\logs\\badusb_shield.log",
-    "\\logs\\spectre_audit.log",
-    "\\logs\\trusted_devices.json",
-    "/logs/security_events.jsonl",
-    "/logs/badusb_shield.log",
+# Spectre's exact canonical runtime log directories & filenames (prevents Desktop\logs\... spoofing)
+_SPECTRE_LOGS_DIR = os.path.normcase(
+    os.path.realpath(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "logs")))
+)
+_SPECTRE_USER_VAULT_DIR = os.path.normcase(
+    os.path.realpath(os.path.abspath(os.path.expanduser("~/.spectre")))
+)
+_SPECTRE_SELF_LOG_FILENAMES = frozenset(
+    {
+        "security_events.jsonl",
+        "badusb_shield.log",
+        "spectre_audit.log",
+        "trusted_devices.json",
+        "forensic_incidents.json",
+    }
 )
 
 # Win32 ReadDirectoryChangesW & Event constants
@@ -197,8 +206,17 @@ def _norm_path(path: str) -> str:
 
 
 def _is_self_artifact_path(path: str) -> bool:
-    low = (path or "").replace("/", "\\").lower()
-    return any(tok.replace("/", "\\") in low for tok in _SELF_LOG_PATH_TOKENS)
+    if not path:
+        return False
+    try:
+        canon = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    except OSError:
+        return False
+    parent = os.path.dirname(canon)
+    base = os.path.basename(canon)
+    if base not in _SPECTRE_SELF_LOG_FILENAMES:
+        return False
+    return parent == _SPECTRE_LOGS_DIR or parent == _SPECTRE_USER_VAULT_DIR
 
 
 def _classify_path_zone(path: str) -> str:
@@ -249,6 +267,21 @@ def default_monitored_fs_paths() -> List[str]:
     return deduped
 
 
+def _sanitize_notify_child_path(root_dir: str, rel_name: str) -> str:
+    """Contain Win32 relative path safely inside `root_dir`, rejecting drive/UNC/.. escapes."""
+    root_abs = _norm_path(os.path.abspath(root_dir))
+    clean_rel = (rel_name or "").split("\x00", 1)[0].strip().lstrip("\\/")
+    if not clean_rel or os.path.isabs(clean_rel) or ":" in clean_rel.split("\\", 1)[0].split("/", 1)[0]:
+        return root_abs
+    joined = _norm_path(os.path.abspath(os.path.join(root_abs, clean_rel)))
+    try:
+        if os.path.commonpath([os.path.normcase(root_abs), os.path.normcase(joined)]) != os.path.normcase(root_abs):
+            return root_abs
+    except ValueError:
+        return root_abs
+    return joined
+
+
 def parse_file_notify_information(raw: bytes, root_dir: str) -> List[Tuple[str, str, Optional[str]]]:
     """
     Parse Win32 `FILE_NOTIFY_INFORMATION` record chain from raw bytes.
@@ -257,15 +290,19 @@ def parse_file_notify_information(raw: bytes, root_dir: str) -> List[Tuple[str, 
     entries: List[Tuple[str, str]] = []
     offset = 0
     total = len(raw)
-    while offset + 12 <= total:
+    max_iters = max(1, (total // 12) + 1)
+    iters = 0
+    while offset + 12 <= total and iters < max_iters:
+        iters += 1
         next_entry = int.from_bytes(raw[offset : offset + 4], "little")
         action_code = int.from_bytes(raw[offset + 4 : offset + 8], "little")
         fn_len = int.from_bytes(raw[offset + 8 : offset + 12], "little")
         name_start = offset + 12
         name_end = min(total, name_start + fn_len)
-        rel_name = raw[name_start:name_end].decode("utf-16-le", errors="replace").strip("\x00")
+        even_len = max(0, (name_end - name_start) & ~1)
+        rel_name = raw[name_start : name_start + even_len].decode("utf-16-le", errors="replace").split("\x00", 1)[0]
         action_str = _FILE_ACTION_MAP.get(action_code, f"UNKNOWN_{action_code}")
-        full_path = _norm_path(os.path.join(root_dir, rel_name)) if rel_name else _norm_path(root_dir)
+        full_path = _sanitize_notify_child_path(root_dir, rel_name)
         entries.append((action_str, full_path))
         if next_entry == 0:
             break
@@ -564,6 +601,8 @@ class WindowsFileSystemWatcher:
                         pass
 
     def start(self) -> str:
+        if self._threads or self._dir_handles:
+            self.stop()
         self._stop_event.clear()
         self.watched_paths.clear()
         self.skipped_paths.clear()
@@ -697,6 +736,7 @@ DEFAULT_REGISTRY_WATCH_SPECS: Tuple[Tuple[str, str], ...] = (
     ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run"),
     ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"),
     ("HKCU", r"Environment"),
+    ("HKCU", r"Software\Microsoft\Command Processor"),
     ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\Run"),
     ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
 )
@@ -794,6 +834,8 @@ class WindowsRegistryMonitor:
             return {"UserInitMprLogonScript", "ComSpec"}
         if low.endswith("user shell folders"):
             return {"Startup", "Common Startup"}
+        if low.endswith("command processor"):
+            return {"AutoRun"}
         return None
 
     def scan_once(self) -> List[RegistryModificationEvent]:
@@ -897,6 +939,8 @@ class WindowsRegistryMonitor:
                 break
 
     def start(self) -> str:
+        if self._thread is not None or self._handles:
+            self.stop()
         self._stop_event.clear()
         self.watched_keys.clear()
         self.skipped_keys.clear()
@@ -985,15 +1029,24 @@ class WindowsRegistryMonitor:
 
 
 def _is_loopback_ip(ip: str) -> bool:
-    s = (ip or "").strip().lower()
-    return s.startswith("127.") or s in ("::1", "::ffff:127.0.0.1", "0.0.0.0", "::")
+    s = (ip or "").strip()
+    if not s:
+        return True
+    try:
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return bool(addr.is_loopback or addr.is_unspecified)
+    except ValueError:
+        low = s.lower()
+        return low.startswith("127.") or low in ("::1", "::ffff:127.0.0.1", "0.0.0.0", "::")
 
 
 class NetworkMetadataCollector:
     """
     Lightweight observation-only outbound connection metadata collector.
-    Reuses `psutil.net_connections(kind='inet')` and skips already-reported
-    `(pid, remote_ip, remote_port)` tuples cleanly while bounded in size.
+    Reuses `psutil.net_connections(kind='inet')`, keys PID identity cache on
+    `(pid, create_time)` to resist Windows PID reuse, and bounds cache memory.
     """
 
     def __init__(
@@ -1016,7 +1069,7 @@ class NetworkMetadataCollector:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._seen_conns: Dict[Tuple[int, str, int], float] = {}
-        self._pid_name_cache: Dict[int, str] = {}
+        self._pid_name_cache: Dict[int, Tuple[float, str]] = {}
 
     def register_ignored_pid(self, pid: int) -> None:
         if pid > 0:
@@ -1024,20 +1077,24 @@ class NetworkMetadataCollector:
                 self._ignored_pids.add(int(pid))
 
     def _resolve_pid_image(self, pid: int) -> str:
-        with self._lock:
-            cached = self._pid_name_cache.get(pid)
-        if cached:
-            return cached
         if psutil is None:
             return "unknown"
         try:
-            name = psutil.Process(pid).name() or "unknown"
+            proc = psutil.Process(pid)
+            ct = float(proc.create_time() or 0.0)
+            with self._lock:
+                cached = self._pid_name_cache.get(pid)
+            if cached is not None and abs(cached[0] - ct) < 1e-3:
+                return cached[1]
+            name = proc.name() or "unknown"
             with self._lock:
                 if len(self._pid_name_cache) > 2048:
                     self._pid_name_cache.clear()
-                self._pid_name_cache[pid] = name
+                self._pid_name_cache[pid] = (ct, name)
             return name
         except Exception:
+            with self._lock:
+                self._pid_name_cache.pop(pid, None)
             return "unknown"
 
     def scan_once(self, now: Optional[float] = None) -> List[NetworkConnectionEvent]:
@@ -1113,6 +1170,8 @@ class NetworkMetadataCollector:
         return emitted
 
     def start(self) -> str:
+        if self._thread is not None and self._thread.is_alive():
+            self.stop()
         self._stop_event.clear()
         if self._snapshot_provider is None and psutil is None:
             self.active_source = NET_SOURCE_UNAVAILABLE
@@ -1169,8 +1228,10 @@ class RuntimeBehaviorCorrelator:
         self._arrivals: Deque[DeviceArrivalEvent] = collections.deque(maxlen=256)
         self._spawns: Deque[ProcessSpawnEvent] = collections.deque(maxlen=512)
         self._fs_events: Deque[FileSystemEvent] = collections.deque(maxlen=1024)
-        self._bulk_ops: Deque[Tuple[float, str, str]] = collections.deque(maxlen=1024)  # (ts, action, path_key)
-        self._bulk_renames: Deque[Tuple[float, str]] = collections.deque(maxlen=512)  # (ts, path_key)
+        self._bulk_ops: Deque[Tuple[float, str, str]] = collections.deque()  # (ts, action, path_key) bounded with O(1) counts
+        self._bulk_path_counts: Dict[str, int] = {}
+        self._bulk_renames: Deque[Tuple[float, str]] = collections.deque()  # (ts, path_key) bounded with O(1) counts
+        self._bulk_rename_counts: Dict[str, int] = {}
         self._reg_events: Deque[RegistryModificationEvent] = collections.deque(maxlen=512)
         self._net_events: Deque[NetworkConnectionEvent] = collections.deque(maxlen=512)
         self._dedupe_history: Dict[Tuple[str, str], Deque[float]] = {}
@@ -1183,6 +1244,8 @@ class RuntimeBehaviorCorrelator:
         self.deduped_count: int = 0
 
     def _emit_if_not_deduped_locked(self, rule_id: str, scope_key: str, ts: float, alert: BehaviorAlert) -> Optional[BehaviorAlert]:
+        if not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
+            return None
         key = (rule_id, scope_key.lower())
         if self.dedupe_sec > 0.0:
             dq = self._dedupe_history.get(key)
@@ -1302,30 +1365,37 @@ class RuntimeBehaviorCorrelator:
 
     def record_fs_event(self, ev: FileSystemEvent) -> List[BehaviorAlert]:
         """Process one filesystem event and emit any triggered observation alerts."""
+        if not isinstance(ev.ts, (int, float)) or not math.isfinite(float(ev.ts)):
+            return []
         emitted: List[BehaviorAlert] = []
         with self._lock:
             self.fs_events_processed += 1
             self._fs_events.append(ev)
 
-            # 1. Sliding-window bulk activity tracking (single op never alerts)
+            # 1. O(1) sliding-window bulk activity tracking (single op never alerts)
             path_key = os.path.normcase(ev.path)
             if ev.action in ("CREATED", "MODIFIED", "DELETED", "RENAMED"):
                 self._bulk_ops.append((ev.ts, ev.action, path_key))
-            while self._bulk_ops and (ev.ts - self._bulk_ops[0][0]) > self.bulk_window_sec:
-                self._bulk_ops.popleft()
+                self._bulk_path_counts[path_key] = self._bulk_path_counts.get(path_key, 0) + 1
+            while self._bulk_ops and (len(self._bulk_ops) > 4096 or (ev.ts - self._bulk_ops[0][0]) > self.bulk_window_sec):
+                _, _, old_pk = self._bulk_ops.popleft()
+                cnt = self._bulk_path_counts.get(old_pk, 0) - 1
+                if cnt <= 0:
+                    self._bulk_path_counts.pop(old_pk, None)
+                else:
+                    self._bulk_path_counts[old_pk] = cnt
 
-            distinct_bulk_paths = {p for _, _, p in self._bulk_ops}
-            if len(distinct_bulk_paths) >= self.bulk_fs_threshold:
-                dirs = sorted({os.path.dirname(p) for p in distinct_bulk_paths})
+            if len(self._bulk_path_counts) >= self.bulk_fs_threshold:
+                dirs = sorted({os.path.dirname(p) for p in self._bulk_path_counts})
                 alert = BehaviorAlert(
                     event_type="BEHAVIOR_BULK_FS_ACTIVITY",
                     rule_id="FS_BULK_ACTIVITY_BURST",
                     severity_score=0.58,
-                    summary=f"Bulk filesystem burst: {len(distinct_bulk_paths)} distinct files touched across {len(dirs)} dir(s) within {self.bulk_window_sec:.0f}s",
+                    summary=f"Bulk filesystem burst: {len(self._bulk_path_counts)} distinct files touched across {len(dirs)} dir(s) within {self.bulk_window_sec:.0f}s",
                     target=ev.zone,
                     correlated_signals=("FS_BURST",),
                     metadata={
-                        "distinct_files": len(distinct_bulk_paths),
+                        "distinct_files": len(self._bulk_path_counts),
                         "affected_dirs": len(dirs),
                         "window_sec": self.bulk_window_sec,
                         "latest_ext": ev.ext_after,
@@ -1338,23 +1408,28 @@ class RuntimeBehaviorCorrelator:
                 if kept is not None:
                     emitted.append(kept)
 
-            # 2. Bulk rename / extension swap burst
+            # 2. O(1) bulk rename / extension swap burst
             if ev.action == "RENAMED" and ev.ext_after and ev.ext_after != ev.ext_before:
                 self._bulk_renames.append((ev.ts, path_key))
-            while self._bulk_renames and (ev.ts - self._bulk_renames[0][0]) > self.bulk_window_sec:
-                self._bulk_renames.popleft()
+                self._bulk_rename_counts[path_key] = self._bulk_rename_counts.get(path_key, 0) + 1
+            while self._bulk_renames and (len(self._bulk_renames) > 2048 or (ev.ts - self._bulk_renames[0][0]) > self.bulk_window_sec):
+                _, old_rk = self._bulk_renames.popleft()
+                rcnt = self._bulk_rename_counts.get(old_rk, 0) - 1
+                if rcnt <= 0:
+                    self._bulk_rename_counts.pop(old_rk, None)
+                else:
+                    self._bulk_rename_counts[old_rk] = rcnt
 
-            distinct_renames = {p for _, p in self._bulk_renames}
-            if len(distinct_renames) >= self.bulk_rename_threshold:
+            if len(self._bulk_rename_counts) >= self.bulk_rename_threshold:
                 alert = BehaviorAlert(
                     event_type="BEHAVIOR_BULK_RENAME",
                     rule_id="FS_BULK_RENAME_BURST",
                     severity_score=0.65,
-                    summary=f"Bulk extension rename burst: {len(distinct_renames)} renames within {self.bulk_window_sec:.0f}s (latest {ev.ext_before}->{ev.ext_after})",
+                    summary=f"Bulk extension rename burst: {len(self._bulk_rename_counts)} renames within {self.bulk_window_sec:.0f}s (latest {ev.ext_before}->{ev.ext_after})",
                     target=ev.zone,
                     correlated_signals=("FS_RENAME_BURST",),
                     metadata={
-                        "distinct_renames": len(distinct_renames),
+                        "distinct_renames": len(self._bulk_rename_counts),
                         "ext_before": ev.ext_before,
                         "ext_after": ev.ext_after,
                         "window_sec": self.bulk_window_sec,
@@ -1591,6 +1666,9 @@ class RuntimeBehaviorMonitor:
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._consumer_thread: Optional[threading.Thread] = None
+        self._drain_lock = threading.Lock()
+        self.latencies_ms: Deque[float] = collections.deque(maxlen=4096)
+        self._lat_lock = threading.Lock()
 
         self.fs_watcher = (
             WindowsFileSystemWatcher(paths=fs_paths, on_event=self._enqueue_event)
@@ -1625,9 +1703,14 @@ class RuntimeBehaviorMonitor:
         """Feed Phase 3A ETW/polling process spawn metadata cleanly."""
         self.correlator.record_process_spawn(spawn)
 
-    def drain_pending_events(self) -> int:
-        batch = self.ring.drain()
+    def _process_batch_locked(self, batch: List[Any]) -> int:
+        now_ts = time.time()
         for ev in batch:
+            det_ts = getattr(ev, "detected_ts", None)
+            if isinstance(det_ts, (int, float)) and det_ts <= now_ts:
+                lat = round(max(0.0, (now_ts - float(det_ts)) * 1000.0), 3)
+                with self._lat_lock:
+                    self.latencies_ms.append(lat)
             if isinstance(ev, FileSystemEvent):
                 self.correlator.record_fs_event(ev)
             elif isinstance(ev, RegistryModificationEvent):
@@ -1636,15 +1719,33 @@ class RuntimeBehaviorMonitor:
                 self.correlator.record_network_event(ev)
         return len(batch)
 
+    def drain_pending_events(self, max_items: Optional[int] = 1024) -> int:
+        with self._drain_lock:
+            batch = self.ring.drain(max_items=max_items)
+            return self._process_batch_locked(batch)
+
+    def flush(self) -> int:
+        """Synchronously drain and process all queued events into the correlator."""
+        total = 0
+        with self._drain_lock:
+            while True:
+                batch = self.ring.drain(max_items=1024)
+                if not batch:
+                    break
+                total += self._process_batch_locked(batch)
+        return total
+
     def _consumer_loop(self) -> None:
         while not self._stop_event.is_set():
             self._wake_event.wait(timeout=0.10)
             self._wake_event.clear()
-            while self.drain_pending_events() > 0:
+            while not self._stop_event.is_set() and self.drain_pending_events(max_items=1024) > 0:
                 pass
-        self.drain_pending_events()
+        self.flush()
 
     def start(self) -> Dict[str, str]:
+        if self._consumer_thread is not None and self._consumer_thread.is_alive():
+            self.stop()
         self._stop_event.clear()
         self._wake_event.clear()
         sources = {
@@ -1676,6 +1777,10 @@ class RuntimeBehaviorMonitor:
     def get_stats(self) -> Dict[str, Any]:
         ring_stats = self.ring.stats()
         corr_stats = self.correlator.get_stats()
+        with self._lat_lock:
+            lats = sorted(self.latencies_ms)
+        p50 = lats[len(lats) // 2] if lats else None
+        p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))] if lats else None
         return {
             "fs_source": self.fs_watcher.active_source if self.fs_watcher else "DISABLED",
             "fs_watched_paths": len(self.fs_watcher.watched_paths) if self.fs_watcher else 0,
@@ -1688,5 +1793,8 @@ class RuntimeBehaviorMonitor:
             "ring_size": ring_stats["size"],
             "ring_dropped": ring_stats["dropped"],
             "ring_total_pushed": ring_stats["total_pushed"],
+            "latency_sample_count": len(lats),
+            "latency_p50_ms": p50,
+            "latency_p95_ms": p95,
             **corr_stats,
         }

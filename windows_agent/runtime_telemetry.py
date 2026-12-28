@@ -21,6 +21,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 import hashlib
+import math
 import os
 import sys
 import threading
@@ -306,6 +307,8 @@ class HidProcessCorrelator:
         if not bucket:
             return False
         # Suppress within half-open [0, dedupe_sec); elapsed == dedupe_sec permits a fresh alert
+        if not isinstance(proc_ts, (int, float)) or not math.isfinite(float(proc_ts)):
+            return True
         for prev_ts in bucket:
             if abs(proc_ts - prev_ts) < self.dedupe_sec:
                 return True
@@ -328,6 +331,10 @@ class HidProcessCorrelator:
             with self._lock:
                 self.spawns_evaluated += 1
             return None
+        if not isinstance(proc.ts, (int, float)) or not math.isfinite(float(proc.ts)):
+            with self._lock:
+                self.spawns_evaluated += 1
+            return None
 
         alert: Optional[CorrelationAlert] = None
         cb = self.on_alert
@@ -341,7 +348,7 @@ class HidProcessCorrelator:
                 if not arr.is_keyboard_untrusted():
                     continue
                 delta_sec = proc.ts - arr.ts
-                if delta_sec < 0.0 or delta_sec > self.window_sec:
+                if not (0.0 <= delta_sec <= self.window_sec):
                     continue
                 if arr.ts >= best_arrival_ts:
                     best_arrival_ts = arr.ts
@@ -1041,25 +1048,40 @@ class RuntimeTelemetryMonitor:
             return None
 
         if ppid > 0:
+            cached_parent = None
             with self._lock:
-                cached_parent = self._pid_meta_cache.get(ppid)
-            if cached_parent:
-                parent_image = cached_parent
-            elif psutil is not None:
+                cached_entry = self._pid_meta_cache.get(ppid)
+            if isinstance(cached_entry, tuple):
+                cached_parent = cached_entry[1]
+                cached_ct = cached_entry[0]
+            elif isinstance(cached_entry, str):
+                cached_parent = cached_entry
+                cached_ct = None
+            else:
+                cached_ct = None
+
+            if psutil is not None:
                 try:
-                    parent_image = psutil.Process(ppid).name()
-                    with self._lock:
-                        if len(self._pid_meta_cache) > 4096:
-                            self._pid_meta_cache.clear()
-                        self._pid_meta_cache[ppid] = parent_image
+                    pproc = psutil.Process(ppid)
+                    p_ct = float(pproc.create_time() or 0.0)
+                    if cached_parent and cached_ct is not None and abs(cached_ct - p_ct) < 1e-3:
+                        parent_image = cached_parent
+                    else:
+                        parent_image = pproc.name()
+                        with self._lock:
+                            if len(self._pid_meta_cache) > 4096:
+                                self._pid_meta_cache.clear()
+                            self._pid_meta_cache[ppid] = (p_ct, parent_image)
                 except Exception:
-                    parent_image = f"pid:{ppid}"
+                    parent_image = cached_parent or f"pid:{ppid}"
+            elif cached_parent:
+                parent_image = cached_parent
 
         with self._lock:
             if len(self._pid_meta_cache) > 4096:
                 self._pid_meta_cache.clear()
             if image and image != "unknown":
-                self._pid_meta_cache[pid] = image
+                self._pid_meta_cache[pid] = (start_ts if create_time_known else 0.0, image)
 
         cmd_sha, cmd_len = hash_cmdline_metadata(cmdline_joined)
         # Wipe temporary joined string reference right after hashing

@@ -113,6 +113,7 @@ _SPECTRE_OWN_FILES: Tuple[str, ...] = (
     "test_phase3_corpus_daemon.py",
     "test_phase3_extreme.py",
     "test_phase3b_behavior.py",
+    "test_phase3_sast_dast_load.py",
     "run_verification_suite.py",
 )
 
@@ -358,9 +359,54 @@ class WindowsProcessGuard:
             return active, (self._trigger_source if active else "")
 
     @staticmethod
-    def _is_self_component(cmdline: str) -> bool:
-        low = (cmdline or "").lower()
-        return any(marker in low for marker in _SPECTRE_OWN_FILES)
+    def _is_self_component(
+        cmdline: str,
+        proc_name: str = "",
+        cmdline_list: Optional[List[str]] = None,
+    ) -> bool:
+        """
+        Verify whether a spawned process is a legitimate SpectreKernel Python entrypoint.
+        Never exempts shells/LOLBins (powershell/cmd/wscript/etc.) on filename substrings.
+        """
+        tokens = list(cmdline_list) if cmdline_list else (cmdline or "").split()
+        if not tokens and not proc_name:
+            return False
+        exe_norm = _norm_proc_name(proc_name or (tokens[0] if tokens else ""))
+        if exe_norm == "spectre_badusb_shield":
+            return True
+        if exe_norm in LOLBIN_PROCESS_NAMES:
+            # Allow only explicit non-Command harden_windows.ps1 script invocations without shell chainer tokens
+            low_full = (cmdline or "").lower()
+            if (
+                exe_norm in ("powershell", "powershell_ise", "pwsh")
+                and "harden_windows.ps1" in low_full
+                and " -command" not in low_full
+                and " -c " not in low_full
+                and not any(op in low_full for op in (";", "|", "&&", "$(", "`"))
+            ):
+                return any(os.path.basename(str(t).strip('"').strip("'").lower()) == "harden_windows.ps1" for t in tokens[1:])
+            return False
+        if exe_norm not in ("python", "pythonw", "python3", "py"):
+            return False
+
+        # For Python runners, never exempt inline `-c` code; require a clean script argument matching _SPECTRE_OWN_FILES
+        for idx, tok in enumerate(tokens[1:], start=1):
+            t = str(tok or "").strip().strip('"').strip("'")
+            if not t:
+                continue
+            if t == "-c":
+                return False
+            if t.startswith("-"):
+                continue
+            if any(bad in t for bad in (";", "|", "&", "$", "<", ">", "`", "\r", "\n")) or "://" in t:
+                return False
+            base = os.path.basename(t.replace("\\", "/")).lower()
+            if base in _SPECTRE_OWN_FILES:
+                return True
+            # First positional non-flag arg wasn't a Spectre file (don't match user args after script)
+            if idx >= 1:
+                return False
+        return False
 
     def evaluate_spawn(
         self,
@@ -389,7 +435,7 @@ class WindowsProcessGuard:
             expected_parent_pids={self._self_pid},
         ):
             return None
-        if self._is_self_component(cmd_str):
+        if self._is_self_component(cmd_str, proc_name=name, cmdline_list=cmdline_list):
             return None
 
         reasons: List[str] = []
@@ -656,7 +702,7 @@ class WindowsProcessGuard:
                 continue
             try:
                 proc = psutil.Process(pid)
-                if self._is_self_component(cmd_str):
+                if self._is_self_component(cmd_str, proc_name=name):
                     continue
                 for c in proc.net_connections(kind="inet"):
                     if c.raddr and len(c.raddr) >= 2 and int(c.raddr.port) in C2_PORTS:
