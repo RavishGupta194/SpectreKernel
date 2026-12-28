@@ -202,6 +202,11 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+try:
+    dwmapi = ctypes.WinDLL('dwmapi')
+except OSError:
+    dwmapi = None
+DWMWA_TRANSITIONS_FORCEDISABLED = 3
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
@@ -852,11 +857,27 @@ def _is_window_topmost(hwnd: int) -> bool:
         return False
 
 
+def _disable_dwm_open_transition(hwnd: int) -> None:
+    """Disables Windows 10/11 DWM pop-in outline animation so modals appear in one crisp frame."""
+    if not hwnd or dwmapi is None:
+        return
+    try:
+        disabled = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(DWMWA_TRANSITIONS_FORCEDISABLED),
+            ctypes.byref(disabled),
+            ctypes.sizeof(disabled),
+        )
+    except Exception:
+        pass
+
+
 def _bring_dialog_topmost_center(root, x: int, y: int, w: int, h: int, steal_focus: bool = True, prep_only: bool = False) -> int:
     """
-    Non-blocking Win32 placement helper (no AttachThreadInput cross-thread queue lock!).
-    - `prep_only=True`: strips min/max buttons & sets exact center/topmost while hidden (`alpha=0`).
-    - `steal_focus=True`: reveals once with `HWND_TOPMOST` + foreground focus.
+    Non-blocking Win32 placement helper (no AttachThreadInput, no WS_EX_LAYERED alpha ghost outline).
+    - `prep_only=True`: strips min/max buttons, disables DWM open transition, and positions while withdrawn.
+    - `steal_focus=True`: ensures HWND_TOPMOST + foreground focus once after deiconify.
     - `steal_focus=False`: lightweight z-order recheck without Tk attribute churn or focus steal.
     """
     hwnd = _get_toplevel_hwnd(root)
@@ -865,6 +886,7 @@ def _bring_dialog_topmost_center(root, x: int, y: int, w: int, h: int, steal_foc
     try:
         if prep_only:
             _strip_min_max_buttons(hwnd)
+            _disable_dwm_open_transition(hwnd)
             user32.SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -876,7 +898,7 @@ def _bring_dialog_topmost_center(root, x: int, y: int, w: int, h: int, steal_foc
             )
             return hwnd
         if steal_focus:
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
         elif not _is_window_topmost(hwnd):
@@ -1219,7 +1241,8 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
 
     root.protocol("WM_DELETE_WINDOW", _on_window_close)
 
-    # Prep frame off-screen (alpha=0) so style strip + centering + widget paint finish in ONE atomic reveal (zero flicker)
+    # Configure style, DWM transition disable, and exact center geometry WHILE STILL WITHDRAWN
+    # (avoids layered-window ghost outline and post-show frame redraws)
     root.update_idletasks()
     x, y, w, h = _center_window_geometry(
         max(510, root.winfo_reqwidth()),
@@ -1228,18 +1251,10 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         root.winfo_screenheight(),
     )
     root.geometry(f"{w}x{h}+{x}+{y}")
-    try:
-        root.attributes("-alpha", 0.0)
-    except Exception:
-        pass
-    root.deiconify()
     root.update_idletasks()
     hwnd = _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False, prep_only=True)
-    root.update_idletasks()
-    try:
-        root.attributes("-alpha", 1.0)
-    except Exception:
-        pass
+    root.deiconify()
+    root.update()
     _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=True, prep_only=False)
     root.focus_force()
 
