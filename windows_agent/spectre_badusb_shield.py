@@ -314,7 +314,7 @@ command_guard = None
 process_guard = None
 gui_prompts_enabled = True
 _prompt_lock = threading.Lock()
-_active_prompt = {"root": None, "instance_id": None, "instance_ids": set()}
+_active_prompt = {"root": None, "instance_id": None, "instance_ids": set(), "dismiss_event": None}
 _main_hook_tid = 0
 _dashboard_tx_queue = queue.Queue(maxsize=64)
 _dashboard_tx_started = False
@@ -1088,6 +1088,14 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     btn_frame.pack(fill="x")
 
     buttons = []
+    ui_results = queue.Queue()
+    dismiss_event = threading.Event()
+
+    with _prompt_lock:
+        _active_prompt["root"] = root
+        _active_prompt["instance_id"] = desc.instance_id.upper()
+        _active_prompt["instance_ids"] = {i.upper() for i in sibling_ids}
+        _active_prompt["dismiss_event"] = dismiss_event
 
     def _set_buttons_state(state: str):
         for btn in buttons:
@@ -1111,29 +1119,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
                     persist=True,
                     prompt_uac=trust_monitor.auto_pnp_disable,
                 )
-
-                def _finish_block():
-                    if ok:
-                        print(
-                            f"[+] Hardware PnP driver disabled: {desc.instance_id}\n"
-                            f"    To re-enable later: python windows_agent\\device_trust.py --enable \"{desc.instance_id}\"",
-                            flush=True,
-                        )
-                        root.destroy()
-                    elif desc.device_kind == "KEYBOARD":
-                        print(f"[*] Keyboard kept in WH_KEYBOARD_LL software lockdown ({msg}).", flush=True)
-                        root.destroy()
-                    else:
-                        _set_buttons_state("normal")
-                        status_lbl.config(
-                            text=f"Driver not blocked ({msg}). Click 'Block / Quarantine' and approve UAC, or [X] to dismiss.",
-                            fg="#C42B1C",
-                        )
-
-                try:
-                    root.after(0, _finish_block)
-                except Exception:
-                    pass
+                ui_results.put(("BLOCK", ok, msg))
 
             threading.Thread(target=_block_worker, daemon=True, name="spectre-uac-block").start()
             return
@@ -1148,21 +1134,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
                 persist=persist,
                 prompt_uac=(allow and trust_monitor.auto_pnp_disable),
             )
-
-            def _finish_allow():
-                if allow and not ok:
-                    _set_buttons_state("normal")
-                    status_lbl.config(
-                        text=f"Saved trust, but PnP re-enable failed ({msg}).",
-                        fg="#C42B1C",
-                    )
-                else:
-                    root.destroy()
-
-            try:
-                root.after(0, _finish_allow)
-            except Exception:
-                pass
+            ui_results.put(("ALLOW" if allow else "DISMISS", ok, msg))
 
         threading.Thread(target=_allow_worker, daemon=True, name="spectre-allow-decision").start()
 
@@ -1241,6 +1213,17 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
 
     root.protocol("WM_DELETE_WINDOW", _on_window_close)
 
+    # Abort cleanly if device was unplugged while Tk widgets were being constructed
+    if dismiss_event.is_set():
+        with _prompt_lock:
+            if _active_prompt["root"] is root:
+                _active_prompt["root"] = None
+                _active_prompt["instance_id"] = None
+                _active_prompt["instance_ids"] = set()
+                _active_prompt["dismiss_event"] = None
+        root.destroy()
+        return
+
     # Configure style, DWM transition disable, and exact center geometry WHILE STILL WITHDRAWN
     # (avoids layered-window ghost outline and post-show frame redraws)
     root.update_idletasks()
@@ -1258,30 +1241,63 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=True, prep_only=False)
     root.focus_force()
 
-    reassert_job = {"id": None}
+    poll_job = {"id": None, "ticks": 0}
 
-    def _keep_on_top():
+    def _poll_ui_events():
         try:
             if not root.winfo_exists():
                 return
-            if hwnd and not _is_window_topmost(hwnd):
+            if dismiss_event.is_set():
+                root.destroy()
+                return
+            while True:
+                try:
+                    kind, ok, msg = ui_results.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "BLOCK":
+                    if ok:
+                        print(
+                            f"[+] Hardware PnP driver disabled: {desc.instance_id}\n"
+                            f"    To re-enable later: python windows_agent\\device_trust.py --enable \"{desc.instance_id}\"",
+                            flush=True,
+                        )
+                        root.destroy()
+                        return
+                    if desc.device_kind == "KEYBOARD":
+                        print(f"[*] Keyboard kept in WH_KEYBOARD_LL software lockdown ({msg}).", flush=True)
+                        root.destroy()
+                        return
+                    _set_buttons_state("normal")
+                    status_lbl.config(
+                        text=f"Driver not blocked ({msg}). Click 'Block / Quarantine' and approve UAC, or [X] to dismiss.",
+                        fg="#C42B1C",
+                    )
+                elif kind == "ALLOW" and not ok:
+                    _set_buttons_state("normal")
+                    status_lbl.config(
+                        text=f"Saved trust, but PnP re-enable failed ({msg}).",
+                        fg="#C42B1C",
+                    )
+                else:
+                    root.destroy()
+                    return
+
+            poll_job["ticks"] += 1
+            if poll_job["ticks"] % 13 == 0 and hwnd and not _is_window_topmost(hwnd):
                 _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False, prep_only=False)
-            reassert_job["id"] = root.after(2000, _keep_on_top)
+            poll_job["id"] = root.after(150, _poll_ui_events)
         except Exception:
-            reassert_job["id"] = None
+            poll_job["id"] = None
 
-    reassert_job["id"] = root.after(2000, _keep_on_top)
+    poll_job["id"] = root.after(150, _poll_ui_events)
 
-    with _prompt_lock:
-        _active_prompt["root"] = root
-        _active_prompt["instance_id"] = desc.instance_id
-        _active_prompt["instance_ids"] = sibling_ids
     try:
         root.mainloop()
     finally:
-        if reassert_job["id"] is not None:
+        if poll_job["id"] is not None:
             try:
-                root.after_cancel(reassert_job["id"])
+                root.after_cancel(poll_job["id"])
             except Exception:
                 pass
         with _prompt_lock:
@@ -1289,20 +1305,20 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
                 _active_prompt["root"] = None
                 _active_prompt["instance_id"] = None
                 _active_prompt["instance_ids"] = set()
+                _active_prompt["dismiss_event"] = None
 
 
 def _on_device_removed(_h_device, removed_instance_id):
     if not removed_instance_id:
         return
+    rem_up = removed_instance_id.upper()
     with _prompt_lock:
-        root = _active_prompt.get("root")
         active_id = _active_prompt.get("instance_id")
         active_ids = _active_prompt.get("instance_ids") or set()
-        if root is not None and (removed_instance_id == active_id or removed_instance_id in active_ids):
-            try:
-                root.after(0, root.destroy)
-            except Exception:
-                pass
+        dismiss_ev = _active_prompt.get("dismiss_event")
+        if dismiss_ev is not None and (rem_up == active_id or rem_up in active_ids):
+            # Thread-safe signal ONLY — never invoke Tk root.after() from _wndproc thread
+            dismiss_ev.set()
 
 
 def _on_wake_or_unlock(reason: str):
@@ -1675,8 +1691,8 @@ def _approval_prompt_worker():
                 still_relevant = True if trust_monitor is None else trust_monitor.is_instance_present_or_quarantined(desc)
                 if gui_prompts_enabled and tk is not None and still_relevant:
                     _show_mouse_approval_dialog(desc, status, pnp_disabled)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[!] Approval prompt worker error ({kind}): {type(exc).__name__}: {exc}", flush=True)
         finally:
             approval_queue.task_done()
 
