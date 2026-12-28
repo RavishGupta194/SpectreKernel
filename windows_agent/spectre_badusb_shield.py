@@ -246,10 +246,11 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
-SW_RESTORE = 9
 GWL_STYLE = -16
+GWL_EXSTYLE = -20
 WS_MINIMIZEBOX = 0x00020000
 WS_MAXIMIZEBOX = 0x00010000
+WS_EX_TOPMOST = 0x00000008
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
@@ -838,30 +839,47 @@ def _strip_min_max_buttons(hwnd: int) -> None:
         pass
 
 
-def _bring_dialog_topmost_center(root, x: int, y: int, w: int, h: int, steal_focus: bool = True) -> int:
-    """Uses Win32 SetWindowPos + AttachThreadInput so the dialog overrides all apps in dead center."""
+def _is_window_topmost(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        else:
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        return bool(ex_style & WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def _bring_dialog_topmost_center(root, x: int, y: int, w: int, h: int, steal_focus: bool = True, prep_only: bool = False) -> int:
+    """
+    Non-blocking Win32 placement helper (no AttachThreadInput cross-thread queue lock!).
+    - `prep_only=True`: strips min/max buttons & sets exact center/topmost while hidden (`alpha=0`).
+    - `steal_focus=True`: reveals once with `HWND_TOPMOST` + foreground focus.
+    - `steal_focus=False`: lightweight z-order recheck without Tk attribute churn or focus steal.
+    """
     hwnd = _get_toplevel_hwnd(root)
     if not hwnd:
         return 0
     try:
-        if steal_focus:
+        if prep_only:
             _strip_min_max_buttons(hwnd)
-            user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_FRAMECHANGED)
-            fg_hwnd = user32.GetForegroundWindow()
-            cur_tid = kernel32.GetCurrentThreadId()
-            fg_pid = wintypes.DWORD(0)
-            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid)) if fg_hwnd else 0
-            attached = False
-            try:
-                if fg_tid and fg_tid != cur_tid:
-                    attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
-                user32.BringWindowToTop(hwnd)
-                user32.SetForegroundWindow(hwnd)
-            finally:
-                if attached:
-                    user32.AttachThreadInput(fg_tid, cur_tid, False)
-        else:
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            )
+            return hwnd
+        if steal_focus:
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        elif not _is_window_topmost(hwnd):
             user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     except Exception:
         pass
@@ -1201,7 +1219,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
 
     root.protocol("WM_DELETE_WINDOW", _on_window_close)
 
-    # Size and center cleanly in the exact middle of the primary screen, overriding all apps
+    # Prep frame off-screen (alpha=0) so style strip + centering + widget paint finish in ONE atomic reveal (zero flicker)
     root.update_idletasks()
     x, y, w, h = _center_window_geometry(
         max(510, root.winfo_reqwidth()),
@@ -1210,11 +1228,20 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         root.winfo_screenheight(),
     )
     root.geometry(f"{w}x{h}+{x}+{y}")
+    try:
+        root.attributes("-alpha", 0.0)
+    except Exception:
+        pass
     root.deiconify()
-    root.lift()
-    root.focus_force()
     root.update_idletasks()
-    _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=True)
+    hwnd = _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False, prep_only=True)
+    root.update_idletasks()
+    try:
+        root.attributes("-alpha", 1.0)
+    except Exception:
+        pass
+    _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=True, prep_only=False)
+    root.focus_force()
 
     reassert_job = {"id": None}
 
@@ -1222,13 +1249,13 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         try:
             if not root.winfo_exists():
                 return
-            root.attributes("-topmost", True)
-            _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False)
-            reassert_job["id"] = root.after(700, _keep_on_top)
+            if hwnd and not _is_window_topmost(hwnd):
+                _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False, prep_only=False)
+            reassert_job["id"] = root.after(2000, _keep_on_top)
         except Exception:
             reassert_job["id"] = None
 
-    reassert_job["id"] = root.after(700, _keep_on_top)
+    reassert_job["id"] = root.after(2000, _keep_on_top)
 
     with _prompt_lock:
         _active_prompt["root"] = root
