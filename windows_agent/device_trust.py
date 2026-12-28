@@ -804,6 +804,7 @@ class HardwareTrustMonitor:
         on_untrusted_device: Optional[Callable[[DeviceDescriptor, str, bool], None]] = None,
         on_device_removed: Optional[Callable[[int, Optional[str]], None]] = None,
         on_wake_or_unlock: Optional[Callable[[str], None]] = None,
+        on_device_arrival: Optional[Callable[[DeviceDescriptor, str, str], None]] = None,
         auto_pnp_disable: bool = True,
         monitor_mice: bool = False,
         composite_coalesce_sec: float = 0.08,
@@ -812,6 +813,7 @@ class HardwareTrustMonitor:
         self.on_untrusted_device = on_untrusted_device
         self.on_device_removed = on_device_removed
         self.on_wake_or_unlock = on_wake_or_unlock
+        self.on_device_arrival = on_device_arrival
         self.auto_pnp_disable = auto_pnp_disable
         self.monitor_mice = monitor_mice
         self.composite_coalesce_sec = max(0.0, float(composite_coalesce_sec))
@@ -834,6 +836,14 @@ class HardwareTrustMonitor:
         self._ready_event = threading.Event()
         self._wndproc_ref = None
         self._running = False
+
+    def _notify_device_arrival(self, desc: DeviceDescriptor, status: str, source: str) -> None:
+        if self.on_device_arrival is None:
+            return
+        try:
+            self.on_device_arrival(desc, status, source)
+        except Exception:
+            pass
 
     def is_lockdown_active(self) -> bool:
         with self._lock:
@@ -896,6 +906,7 @@ class HardwareTrustMonitor:
                             self.untrusted_handles.add(desc.h_device)
                             self.trusted_handles.discard(desc.h_device)
             findings.append((desc, status))
+            self._notify_device_arrival(desc, status, "initial_scan")
             if status in ("UNTRUSTED", "BLOCKED"):
                 self._handle_untrusted_found(desc, status)
 
@@ -1187,6 +1198,7 @@ class HardwareTrustMonitor:
                 self.on_device_removed(0, desc.instance_id)
 
         for desc, status, pre_dis in arrived_to_notify:
+            self._notify_device_arrival(desc, status, "pnp_replug")
             self._handle_untrusted_found(desc, status, pre_disabled=pre_dis)
 
     def _check_new_usb_network_adapters(self) -> None:
@@ -1206,6 +1218,7 @@ class HardwareTrustMonitor:
                 already_prompted = net_desc.instance_id in self._prompted_instances
             if not already_prompted:
                 status = self._effective_status(net_desc)
+                self._notify_device_arrival(net_desc, status, "usb_net")
                 if status in ("UNTRUSTED", "BLOCKED"):
                     self._handle_untrusted_found(net_desc, status)
 
@@ -1246,6 +1259,7 @@ class HardwareTrustMonitor:
                     self.untrusted_handles.add(h_device)
                     self.trusted_handles.discard(h_device)
 
+        self._notify_device_arrival(desc, status, "raw_input_arrival")
         if status in ("UNTRUSTED", "BLOCKED"):
             self._handle_untrusted_found(desc, status)
 

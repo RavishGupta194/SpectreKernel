@@ -53,6 +53,7 @@ from command_guard import (
     is_sensitive_terminal_context,
     sanitize_command_for_log,
 )
+from runtime_telemetry import CorrelationAlert, RuntimeTelemetryMonitor
 from device_trust import (
     DeviceDescriptor,
     HardwareTrustMonitor,
@@ -1332,6 +1333,55 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
             pass
 
 
+def _on_runtime_correlation_alert(alert: CorrelationAlert):
+    """Observation-only Phase 3A WARN logger for HID_ARRIVAL_SHELL_SPAWN."""
+    dev_id = alert.device.get("device_id", "")
+    vid_pid = alert.device.get("vid_pid", "") or "N/A"
+    timestamp = time.strftime("%H:%M:%S")
+    print(
+        f"\n[!] ⚠️ [{timestamp}] [OBSERVATION_ONLY WARN] HID_ARRIVAL_SHELL_SPAWN: "
+        f"untrusted={vid_pid} -> {alert.image} (pid={alert.pid}, parent={alert.parent}, "
+        f"delta_ms={alert.delta_ms}, source={alert.source})",
+        flush=True,
+    )
+    enqueue_security_audit_event(
+        source="RuntimeTelemetryMonitor",
+        decision="WARN",
+        rule_hits=["HID_ARRIVAL_SHELL_SPAWN"],
+        heuristic_risk=0.60,
+        analysis_coverage=alert.source,
+        target_window=alert.parent,
+        target_file=alert.image,
+        raw_command="",
+        reasons=[
+            f"Untrusted {alert.device.get('device_kind', 'KEYBOARD')} ({vid_pid}) "
+            f"followed by {alert.image} (pid={alert.pid}, parent={alert.parent}, delta_ms={alert.delta_ms})"
+        ],
+        pid=alert.pid,
+        extra={"correlation": alert.to_dict()},
+        include_command=False,
+    )
+    send_alert_to_dashboard(
+        attack_desc=(
+            f"Observation-only WARN: untrusted keyboard arrival ({vid_pid}) "
+            f"followed by {alert.image} after {alert.delta_ms} ms"
+        ),
+        speed_wpm=0,
+        name="HID_ARRIVAL_SHELL_SPAWN",
+        rule_id="HID_ARRIVAL_SHELL_SPAWN",
+        target=f"{alert.image} (pid={alert.pid}, parent={alert.parent}, dev={dev_id})",
+        action="WARN (OBSERVATION_ONLY)",
+        pid=alert.pid,
+        decision="WARN",
+        heuristic_risk=0.60,
+        analysis_coverage=alert.source,
+        enforcement_status="OBSERVED_ONLY",
+        dedup_key=f"hid_corr:{dev_id}:{alert.image}",
+        pre_execution_prevented=False,
+        prevention_stage="OBSERVATION_ONLY",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
@@ -1392,12 +1442,17 @@ def main():
         on_threat_warn=_on_rogue_process_warn,
         poll_interval_sec=0.10,
     )
+    runtime_telemetry = RuntimeTelemetryMonitor(
+        on_alert=_on_runtime_correlation_alert,
+        allow_etw=True,
+    )
     trust_store = TrustedDeviceStore(args.store or get_default_trust_file())
     trust_monitor = HardwareTrustMonitor(
         store=trust_store,
         on_untrusted_device=_on_untrusted_hardware,
         on_device_removed=_on_device_removed,
         on_wake_or_unlock=_on_wake_or_unlock,
+        on_device_arrival=runtime_telemetry.on_device_trust_event,
         auto_pnp_disable=(not args.no_pnp),
         monitor_mice=args.monitor_mice,
     )
@@ -1426,6 +1481,8 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
     threading.Thread(target=run_suppression_loop, daemon=True, name="spectre-run-suppressor").start()
 
     process_guard.start()
+    runtime_source = runtime_telemetry.start()
+    print(f"[*] Phase 3A Runtime Telemetry active source: {runtime_source} ({runtime_telemetry.etw_reason})", flush=True)
     trust_monitor.start()
     findings = trust_monitor.scan_initial_devices()
     for desc, status in findings:
@@ -1460,6 +1517,7 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
         print("\n[*] Unhooking Windows input listener...")
     finally:
         process_guard.stop()
+        runtime_telemetry.stop()
         trust_monitor.stop()
         if hook:
             user32.UnhookWindowsHookEx(hook)
