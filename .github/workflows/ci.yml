@@ -23,6 +23,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install Python dependencies
+        shell: bash
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -31,11 +32,17 @@ jobs:
         run: python -m compileall -q daemon tests windows_agent
 
       - name: Run platform-independent & AST suites
+        shell: bash
         run: |
           python tests/test_device_trust.py
           python tests/test_payload_corpus.py
           python tests/test_step3_guards.py
           python tests/test_phase2_static_ast.py
+
+      - name: Run Linux-oriented daemon & adversarial suites
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
           python tests/run_verification_suite.py
           python tests/test_fim_tamper.py
           python tests/test_ransomware.py
@@ -63,6 +70,7 @@ jobs:
           cache-dependency-path: '${{ matrix.app }}/package-lock.json'
 
       - name: Install dependencies & build ${{ matrix.app }}
+        shell: bash
         working-directory: ${{ matrix.app }}
         run: |
           npm ci

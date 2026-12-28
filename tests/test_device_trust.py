@@ -340,6 +340,13 @@ def test_live_windows_raw_input_monitor():
         )
 
         all_internal = all(d.transport == "INTERNAL" for d in raw_kbds if not store.devices)
+        if os.environ.get("CI") == "true" and len(raw_kbds) == 0:
+            core_ok = bool(started and xml_ok)
+            return log_test(
+                "Live Win32 Raw Input & Service XML",
+                "SKIP" if core_ok else "FAIL",
+                f"headless runner (CI=true, keyboards=0 -> kbd check skipped), started={started}, xml={xml_ok}",
+            )
         ok = started and len(raw_kbds) >= 1 and len(findings) >= 1 and xml_ok
         return log_test(
             "Live Win32 Raw Input & Service XML",
