@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import time
 import json
-from typing import Optional
+from typing import Optional, Tuple
 import ctypes
 from ctypes import wintypes
 import threading
@@ -203,10 +203,76 @@ user32 = ctypes.WinDLL('user32', use_last_error=True)
 kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 shell32 = ctypes.WinDLL('shell32', use_last_error=True)
 try:
+    comctl32 = ctypes.WinDLL('comctl32', use_last_error=True)
+except OSError:
+    comctl32 = None
+try:
     dwmapi = ctypes.WinDLL('dwmapi')
 except OSError:
     dwmapi = None
 DWMWA_TRANSITIONS_FORCEDISABLED = 3
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+
+# Native Windows TaskDialogIndirect (comctl32 v6) constants
+TDF_ALLOW_DIALOG_CANCELLATION = 0x0008
+TDF_USE_COMMAND_LINKS = 0x0010
+TDF_EXPANDED_BY_DEFAULT = 0x0080
+TDF_CALLBACK_TIMER = 0x0800
+TDN_CREATED = 0
+TDN_BUTTON_CLICKED = 2
+TDN_TIMER = 4
+TDM_CLICK_BUTTON = 0x0400 + 102
+TDM_SET_ELEMENT_TEXT = 0x0400 + 108
+TDE_FOOTER = 2
+TD_ERROR_ICON = 0xFFFE
+TD_SHIELD_ICON = 0xFFFC
+IDCANCEL_BTN = 2
+BTN_ID_BLOCK = 1001
+BTN_ID_ALLOW_SESSION = 1002
+BTN_ID_TRUST_PERM = 1003
+
+_PFTASKDIALOGCALLBACK = ctypes.WINFUNCTYPE(
+    ctypes.c_long, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, ctypes.c_ssize_t
+)
+
+
+class _TASKDIALOG_BUTTON(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("nButtonID", ctypes.c_int),
+        ("pszButtonText", wintypes.LPCWSTR),
+    ]
+
+
+class _TASKDIALOGCONFIG(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("hwndParent", wintypes.HWND),
+        ("hInstance", wintypes.HINSTANCE),
+        ("dwFlags", wintypes.DWORD),
+        ("dwCommonButtons", wintypes.DWORD),
+        ("pszWindowTitle", wintypes.LPCWSTR),
+        ("hMainIcon", wintypes.LPVOID),
+        ("pszMainInstruction", wintypes.LPCWSTR),
+        ("pszContent", wintypes.LPCWSTR),
+        ("cButtons", wintypes.UINT),
+        ("pButtons", ctypes.POINTER(_TASKDIALOG_BUTTON)),
+        ("nDefaultButton", ctypes.c_int),
+        ("cRadioButtons", wintypes.UINT),
+        ("pRadioButtons", ctypes.c_void_p),
+        ("nDefaultRadioButton", ctypes.c_int),
+        ("pszVerificationText", wintypes.LPCWSTR),
+        ("pszExpandedInformation", wintypes.LPCWSTR),
+        ("pszExpandedControlText", wintypes.LPCWSTR),
+        ("pszCollapsedControlText", wintypes.LPCWSTR),
+        ("hFooterIcon", wintypes.LPVOID),
+        ("pszFooter", wintypes.LPCWSTR),
+        ("pfCallback", _PFTASKDIALOGCALLBACK),
+        ("lpCallbackData", ctypes.c_ssize_t),
+        ("cxWidth", wintypes.UINT),
+    ]
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
@@ -279,6 +345,12 @@ user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.BringWindowToTop.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
 if ctypes.sizeof(ctypes.c_void_p) == 8:
     user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
@@ -313,44 +385,8 @@ trust_monitor = None
 command_guard = None
 process_guard = None
 gui_prompts_enabled = True
-quiet_blocked_enabled = False
-BLOCKED_CHIME_COOLDOWN_SEC = 20.0
-_blocked_reinsert_lock = threading.Lock()
-_blocked_reinsert_counts = {}
-_blocked_chime_last_ts = {}
 _prompt_lock = threading.Lock()
-_active_prompt = {"root": None, "instance_id": None, "instance_ids": set(), "dismiss_event": None}
-
-
-def _record_blocked_reinsert(instance_id: str, now: Optional[float] = None, cooldown_sec: float = BLOCKED_CHIME_COOLDOWN_SEC):
-    """Tracks repeat insertions of a permanently BLOCKED device and gates the alert chime via cooldown."""
-    key = (instance_id or "UNKNOWN").upper()
-    ts = time.monotonic() if now is None else float(now)
-    with _blocked_reinsert_lock:
-        if len(_blocked_reinsert_counts) >= 256:
-            _blocked_reinsert_counts.clear()
-            _blocked_chime_last_ts.clear()
-        attempt = _blocked_reinsert_counts.get(key, 0) + 1
-        _blocked_reinsert_counts[key] = attempt
-        last_ts = _blocked_chime_last_ts.get(key)
-        should_chime = (last_ts is None) or ((ts - last_ts) >= cooldown_sec)
-        if should_chime:
-            _blocked_chime_last_ts[key] = ts
-    return attempt, should_chime
-
-
-def _play_blocked_alert_chime():
-    """Plays a short (~0.7s) 3-tone warning chime for permanently BLOCKED devices (non-looping)."""
-    try:
-        for idx, (freq, dur_ms) in enumerate(((988, 160), (740, 160), (988, 260))):
-            winsound.Beep(freq, dur_ms)
-            if idx < 2:
-                time.sleep(0.07)
-    except Exception:
-        try:
-            winsound.MessageBeep(winsound.MB_ICONHAND)
-        except Exception:
-            pass
+_active_prompt = {"hwnd": 0, "instance_id": None, "instance_ids": set(), "dismiss_event": None}
 _main_hook_tid = 0
 _dashboard_tx_queue = queue.Queue(maxsize=64)
 _dashboard_tx_started = False
@@ -780,7 +816,6 @@ def _build_device_dialog_spec(
     siblings: list,
     is_admin_flag: bool,
     auto_pnp_disable: bool,
-    blocked_attempt: int = 0,
 ) -> dict:
     """Builds native Windows-style copy, severity palette, warnings, and detail rows."""
     sibling_kinds = sorted({s.device_kind for s in siblings})
@@ -790,9 +825,8 @@ def _build_device_dialog_spec(
         "USB_NET": "Network Adapter",
     }
     kind_label = kind_label_map.get(desc.device_kind, desc.device_kind.title())
-    is_blocked = (str(status).upper() == "BLOCKED")
     is_composite_kbd = ("MOUSE" in sibling_kinds and "KEYBOARD" in sibling_kinds)
-    is_critical = (is_blocked or desc.device_kind in ("KEYBOARD", "USB_NET") or clone_risk or is_composite_kbd)
+    is_critical = (desc.device_kind in ("KEYBOARD", "USB_NET") or clone_risk or is_composite_kbd)
 
     if is_critical:
         accent_bar = "#C42B1C"
@@ -824,11 +858,6 @@ def _build_device_dialog_spec(
         quarantine_text = "Device held pending your approval."
 
     warnings = []
-    if is_blocked:
-        if blocked_attempt > 0:
-            warnings.append(f"Permanently blocked device re-inserted (Attempt #{blocked_attempt} this session).")
-        else:
-            warnings.append("This device is permanently blocked on this PC.")
     if is_composite_kbd:
         warnings.append("Composite dongle exposes a HID KEYBOARD interface alongside mouse input.")
     if clone_risk:
@@ -842,27 +871,14 @@ def _build_device_dialog_spec(
         ("VID:PID", desc.vid_pid or "N/A"),
         ("Status", status),
     ]
-    if is_blocked and blocked_attempt > 0:
-        details.append(("Attempt", f"#{blocked_attempt} (this session)"))
     if len(siblings) > 1:
         details.append(("Interfaces", f"{len(siblings)} ({', '.join(sibling_kinds)} — single decision applies to all)"))
     details.append(("Instance ID", desc.instance_id))
 
-    if is_blocked:
-        heading = (
-            f"Blocked {desc.transport} {kind_label} re-inserted (Attempt #{blocked_attempt})"
-            if blocked_attempt > 0
-            else f"Blocked {desc.transport} {kind_label} re-inserted"
-        )
-        subtitle = "This device was previously blocked permanently and remains disabled."
-    else:
-        heading = f"Untrusted {desc.transport} {kind_label} detected"
-        subtitle = "Do you want to allow this external device to connect to this PC?"
-
     return {
         "title": "SpectreKernel Security",
-        "heading": heading,
-        "subtitle": subtitle,
+        "heading": f"Untrusted {desc.transport} {kind_label} detected",
+        "subtitle": "Do you want to allow this external device to connect to this PC?",
         "quarantine_text": quarantine_text,
         "warnings": warnings,
         "details": details,
@@ -1003,13 +1019,142 @@ def _bind_win_button_hover(btn, base_bg: str, base_bd: str, hover_bg: str, hover
     btn.bind("<Leave>", _on_leave)
 
 
-def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disabled: bool, blocked_attempt: int = 0):
+def _run_native_hardware_task_dialog(
+    spec: dict,
+    is_critical: bool,
+    desc: DeviceDescriptor,
+    pnp_disabled: bool,
+    sibling_ids: set,
+    footer_error: str = "",
+) -> Tuple[int, bool]:
     """
-    Displays a native Windows-style centered topmost approval dialog for an untrusted
-    external device. Requires mouse/touchpad clicks only so users can approve/block
-    safely even while keyboard lockdown is active.
+    Displays the real Windows `comctl32.dll` v6 TaskDialogIndirect modal (zero Tkinter/tcl86t.dll!).
+    Returns `(button_id, dismissed_by_unplug)`.
     """
-    if tk is None or trust_monitor is None:
+    if comctl32 is None or not hasattr(comctl32, "TaskDialogIndirect"):
+        return 0, False
+
+    dismiss_event = threading.Event()
+    state = {"hwnd": 0, "ticks": 0, "dismiss_sent": False}
+    upper_ids = {i.upper() for i in sibling_ids}
+
+    with _prompt_lock:
+        _active_prompt["hwnd"] = 0
+        _active_prompt["instance_id"] = desc.instance_id.upper()
+        _active_prompt["instance_ids"] = upper_ids
+        _active_prompt["dismiss_event"] = dismiss_event
+
+    content_parts = [spec["quarantine_text"]]
+    if spec["warnings"]:
+        content_parts.append("\n".join(f"Warning: {w}" for w in spec["warnings"]))
+    content_text = "\n\n".join(content_parts)
+    details_text = "\n".join(f"{lbl}: {val}" for lbl, val in spec["details"])
+    footer_text = footer_error or "Use your mouse or touchpad to respond. External keyboards stay blocked until approved."
+
+    buttons = (_TASKDIALOG_BUTTON * 3)(
+        _TASKDIALOG_BUTTON(BTN_ID_BLOCK, "Block / Quarantine\nDisable this device driver and save your block decision."),
+        _TASKDIALOG_BUTTON(BTN_ID_ALLOW_SESSION, "Allow Until Unplug\nPermit this device temporarily until disconnected."),
+        _TASKDIALOG_BUTTON(BTN_ID_TRUST_PERM, "Trust Permanently\nAdd this device and USB port to the trusted allowlist."),
+    )
+
+    def _callback(hwnd, msg, wparam, _lparam, _data):
+        if msg == TDN_CREATED:
+            state["hwnd"] = int(hwnd or 0)
+            with _prompt_lock:
+                if _active_prompt["dismiss_event"] is dismiss_event:
+                    _active_prompt["hwnd"] = state["hwnd"]
+            if dismiss_event.is_set() and state["hwnd"]:
+                state["dismiss_sent"] = True
+                user32.PostMessageW(state["hwnd"], TDM_CLICK_BUTTON, IDCANCEL_BTN, 0)
+                return 0
+            try:
+                rect = wintypes.RECT()
+                sw = user32.GetSystemMetrics(SM_CXSCREEN) or 1280
+                sh = user32.GetSystemMetrics(SM_CYSCREEN) or 720
+                if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    rw = max(1, rect.right - rect.left)
+                    rh = max(1, rect.bottom - rect.top)
+                else:
+                    rw, rh = 520, 420
+                x, y, w, h = _center_window_geometry(rw, rh, sw, sh)
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            return 0
+
+        if msg == TDN_TIMER:
+            if dismiss_event.is_set() and not state["dismiss_sent"] and state["hwnd"]:
+                state["dismiss_sent"] = True
+                user32.PostMessageW(state["hwnd"], TDM_CLICK_BUTTON, IDCANCEL_BTN, 0)
+                return 0
+            state["ticks"] += 1
+            if state["ticks"] % 10 == 0 and state["hwnd"] and not _is_window_topmost(state["hwnd"]):
+                user32.SetWindowPos(state["hwnd"], HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            return 0
+
+        if msg == TDN_BUTTON_CLICKED:
+            btn_id = int(wparam)
+            if (
+                btn_id == IDCANCEL_BTN
+                and not dismiss_event.is_set()
+                and not pnp_disabled
+                and desc.device_kind == "KEYBOARD"
+            ):
+                # Do not strand user in software keyboard lockdown without explicit action
+                msg_buf = ctypes.c_wchar_p("Action required: Unplug the device or choose Block / Allow / Trust above.")
+                user32.SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT, TDE_FOOTER, ctypes.cast(msg_buf, wintypes.LPARAM))
+                return 1  # S_FALSE keeps dialog open
+            return 0
+        return 0
+
+    cb_ref = _PFTASKDIALOGCALLBACK(_callback)
+    cfg = _TASKDIALOGCONFIG()
+    cfg.cbSize = ctypes.sizeof(_TASKDIALOGCONFIG)
+    cfg.dwFlags = (
+        TDF_ALLOW_DIALOG_CANCELLATION
+        | TDF_USE_COMMAND_LINKS
+        | TDF_EXPANDED_BY_DEFAULT
+        | TDF_CALLBACK_TIMER
+    )
+    cfg.pszWindowTitle = spec["title"]
+    cfg.hMainIcon = ctypes.c_void_p(TD_ERROR_ICON if is_critical else TD_SHIELD_ICON)
+    cfg.pszMainInstruction = spec["heading"]
+    cfg.pszContent = content_text
+    cfg.cButtons = 3
+    cfg.pButtons = buttons
+    cfg.nDefaultButton = BTN_ID_BLOCK
+    cfg.pszExpandedInformation = details_text
+    cfg.pszExpandedControlText = "Hide device details"
+    cfg.pszCollapsedControlText = "Show device details"
+    cfg.pszFooter = footer_text
+    cfg.pfCallback = cb_ref
+    cfg.cxWidth = 240
+
+    selected_btn = ctypes.c_int(0)
+    try:
+        hr = comctl32.TaskDialogIndirect(ctypes.byref(cfg), ctypes.byref(selected_btn), None, None)
+        if hr != 0:
+            print(f"[!] TaskDialogIndirect failed with HRESULT=0x{hr & 0xFFFFFFFF:08X}", flush=True)
+            return 0, dismiss_event.is_set()
+        return int(selected_btn.value), dismiss_event.is_set()
+    finally:
+        with _prompt_lock:
+            if _active_prompt["dismiss_event"] is dismiss_event:
+                _active_prompt["hwnd"] = 0
+                _active_prompt["instance_id"] = None
+                _active_prompt["instance_ids"] = set()
+                _active_prompt["dismiss_event"] = None
+
+
+def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
+    """
+    Displays the native Windows `TaskDialogIndirect` centered topmost security modal
+    for an untrusted external device. Eliminates Tkinter/tcl86t.dll crashes completely
+    while supporting thread-safe auto-dismiss on unplug and mouse/touchpad-only clicks.
+    """
+    if trust_monitor is None:
         return
 
     clone_risk = trust_store.has_vid_pid_clone_risk(desc) if trust_store else False
@@ -1023,346 +1168,75 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         siblings=siblings,
         is_admin_flag=is_admin(),
         auto_pnp_disable=trust_monitor.auto_pnp_disable,
-        blocked_attempt=blocked_attempt,
     )
+    is_critical = (spec["accent_bar"] == "#C42B1C")
+    footer_error = ""
 
-    root = tk.Tk()
-    root.withdraw()
-    root.title(spec["title"])
-    root.attributes("-topmost", True)
-    root.configure(bg="#FFFFFF")
-    root.resizable(False, False)
-
-    # Top accent stripe (authentic Windows Security / UAC style)
-    tk.Frame(root, bg=spec["accent_bar"], height=4).pack(fill="x")
-
-    # Header band with shield icon + primary instruction
-    header = tk.Frame(root, bg=spec["header_bg"], padx=18, pady=14)
-    header.pack(fill="x")
-
-    icon_canvas = tk.Canvas(header, width=40, height=40, bg=spec["header_bg"], highlightthickness=0, bd=0)
-    icon_canvas.pack(side="left", padx=(0, 14), anchor="n")
-    _draw_windows_shield_icon(icon_canvas, spec["shield_fill"], spec["shield_outline"])
-
-    head_text = tk.Frame(header, bg=spec["header_bg"])
-    head_text.pack(side="left", fill="x", expand=True)
-    tk.Label(
-        head_text,
-        text=spec["heading"],
-        font=("Segoe UI", 12, "bold"),
-        fg=spec["heading_fg"],
-        bg=spec["header_bg"],
-        anchor="w",
-        justify="left",
-        wraplength=410,
-    ).pack(fill="x", anchor="w")
-    tk.Label(
-        head_text,
-        text=spec["subtitle"],
-        font=("Segoe UI", 9),
-        fg="#2D2D2D",
-        bg=spec["header_bg"],
-        anchor="w",
-        justify="left",
-        wraplength=410,
-    ).pack(fill="x", anchor="w", pady=(3, 0))
-
-    tk.Frame(root, bg=spec["header_border"], height=1).pack(fill="x")
-
-    # Main white content area
-    body = tk.Frame(root, bg="#FFFFFF", padx=20, pady=14)
-    body.pack(fill="both", expand=True)
-
-    tk.Label(
-        body,
-        text=spec["quarantine_text"],
-        font=("Segoe UI", 9),
-        fg="#1F1F1F",
-        bg="#FFFFFF",
-        anchor="w",
-        justify="left",
-        wraplength=465,
-    ).pack(fill="x", anchor="w", pady=(0, 10))
-
-    if spec["warnings"]:
-        warn_outer = tk.Frame(body, bg="#FDF3F4", highlightbackground="#E8B7BC", highlightthickness=1)
-        warn_outer.pack(fill="x", pady=(0, 10))
-        tk.Frame(warn_outer, bg="#C42B1C", width=4).pack(side="left", fill="y")
-        warn_inner = tk.Frame(warn_outer, bg="#FDF3F4", padx=10, pady=7)
-        warn_inner.pack(side="left", fill="both", expand=True)
-        for idx, msg in enumerate(spec["warnings"]):
-            tk.Label(
-                warn_inner,
-                text=msg,
-                font=("Segoe UI", 9, "bold"),
-                fg="#8E1910",
-                bg="#FDF3F4",
-                anchor="w",
-                justify="left",
-                wraplength=435,
-            ).pack(fill="x", anchor="w", pady=(0 if idx == 0 else 2, 0))
-
-    # Crisp native Windows-style details box
-    details_box = tk.Frame(body, bg="#F9F9F9", highlightbackground="#E1E1E1", highlightthickness=1, padx=12, pady=9)
-    details_box.pack(fill="x")
-    details_box.columnconfigure(1, weight=1)
-    for row_idx, (label_txt, val_txt) in enumerate(spec["details"]):
-        tk.Label(
-            details_box,
-            text=f"{label_txt}:",
-            font=("Segoe UI", 9, "bold"),
-            fg="#605E5C",
-            bg="#F9F9F9",
-            anchor="nw",
-            width=12,
-        ).grid(row=row_idx, column=0, sticky="nw", pady=1, padx=(0, 8))
-        tk.Label(
-            details_box,
-            text=val_txt,
-            font=("Segoe UI", 9),
-            fg="#1F1F1F",
-            bg="#F9F9F9",
-            anchor="nw",
-            justify="left",
-            wraplength=345,
-        ).grid(row=row_idx, column=1, sticky="nw", pady=1)
-
-    status_lbl = tk.Label(
-        body,
-        text="",
-        font=("Segoe UI", 9, "bold"),
-        fg="#005FB8",
-        bg="#FFFFFF",
-        anchor="w",
-        justify="left",
-        wraplength=465,
-    )
-    status_lbl.pack(fill="x", anchor="w", pady=(8, 0))
-
-    # Native Windows footer bar
-    tk.Frame(root, bg="#DFDFDF", height=1).pack(fill="x")
-    btn_frame = tk.Frame(root, bg="#F0F0F0", padx=18, pady=12)
-    btn_frame.pack(fill="x")
-
-    buttons = []
-    ui_results = queue.Queue()
-    dismiss_event = threading.Event()
-
-    with _prompt_lock:
-        _active_prompt["root"] = root
-        _active_prompt["instance_id"] = desc.instance_id.upper()
-        _active_prompt["instance_ids"] = {i.upper() for i in sibling_ids}
-        _active_prompt["dismiss_event"] = dismiss_event
-
-    def _set_buttons_state(state: str):
-        for btn in buttons:
-            try:
-                btn.config(state=state)
-            except Exception:
-                pass
-
-    def _choose(allow: bool, persist: bool):
-        _set_buttons_state("disabled")
-        if not allow and persist:
-            status_lbl.config(
-                text="Applying PnP quarantine (click Yes on the UAC prompt if shown)...",
-                fg="#005FB8",
-            )
-
-            def _block_worker():
-                ok, msg = trust_monitor.apply_user_decision(
-                    desc,
-                    allow=False,
-                    persist=True,
-                    prompt_uac=trust_monitor.auto_pnp_disable,
-                )
-                ui_results.put(("BLOCK", ok, msg))
-
-            threading.Thread(target=_block_worker, daemon=True, name="spectre-uac-block").start()
+    # Retry loop only when a Block/Allow PnP call fails on a device that stays attached
+    for _attempt in range(3):
+        btn_id, unplugged = _run_native_hardware_task_dialog(
+            spec=spec,
+            is_critical=is_critical,
+            desc=desc,
+            pnp_disabled=pnp_disabled,
+            sibling_ids=sibling_ids,
+            footer_error=footer_error,
+        )
+        if unplugged or btn_id == 0:
             return
 
-        if allow:
-            status_lbl.config(text="Applying trust decision...", fg="#005FB8")
-
-        def _allow_worker():
+        if btn_id == BTN_ID_BLOCK:
             ok, msg = trust_monitor.apply_user_decision(
                 desc,
-                allow=allow,
-                persist=persist,
-                prompt_uac=(allow and trust_monitor.auto_pnp_disable),
+                allow=False,
+                persist=True,
+                prompt_uac=trust_monitor.auto_pnp_disable,
             )
-            ui_results.put(("ALLOW" if allow else "DISMISS", ok, msg))
+            if ok:
+                print(
+                    f"[+] Hardware PnP driver disabled: {desc.instance_id}\n"
+                    f"    To re-enable later: python windows_agent\\device_trust.py --enable \"{desc.instance_id}\"",
+                    flush=True,
+                )
+                return
+            if desc.device_kind == "KEYBOARD":
+                print(f"[*] Keyboard kept in WH_KEYBOARD_LL software lockdown ({msg}).", flush=True)
+                return
+            footer_error = f"Driver not blocked ({msg}). Click Block / Quarantine and approve UAC, or [X] to dismiss."
+            continue
 
-        threading.Thread(target=_allow_worker, daemon=True, name="spectre-allow-decision").start()
-
-    # Safe default button on the left (Windows Security accent red); secondary neutral Windows buttons on the right
-    b_block = tk.Button(
-        btn_frame,
-        text="Block / Quarantine",
-        command=lambda: _choose(False, True),
-        bg="#C42B1C",
-        activebackground="#A82317",
-        fg="#FFFFFF",
-        activeforeground="#FFFFFF",
-        font=("Segoe UI", 9, "bold"),
-        relief="flat",
-        bd=0,
-        highlightthickness=1,
-        highlightbackground="#9E1F14",
-        padx=14,
-        pady=5,
-        cursor="hand2",
-    )
-    b_block.pack(side="left")
-    _bind_win_button_hover(b_block, "#C42B1C", "#9E1F14", "#A82317", "#7D1810")
-    buttons.append(b_block)
-
-    b_trust = tk.Button(
-        btn_frame,
-        text="Trust Permanently",
-        command=lambda: _choose(True, True),
-        bg="#FFFFFF",
-        activebackground="#CCE4F7",
-        fg="#1F1F1F",
-        activeforeground="#1F1F1F",
-        font=("Segoe UI", 9),
-        relief="flat",
-        bd=0,
-        highlightthickness=1,
-        highlightbackground="#8A8A8A",
-        padx=12,
-        pady=5,
-        cursor="hand2",
-    )
-    b_trust.pack(side="right")
-    _bind_win_button_hover(b_trust, "#FFFFFF", "#8A8A8A", "#E5F1FB", "#0078D7")
-    buttons.append(b_trust)
-
-    b_sess = tk.Button(
-        btn_frame,
-        text="Allow Until Unplug",
-        command=lambda: _choose(True, False),
-        bg="#FFFFFF",
-        activebackground="#CCE4F7",
-        fg="#1F1F1F",
-        activeforeground="#1F1F1F",
-        font=("Segoe UI", 9),
-        relief="flat",
-        bd=0,
-        highlightthickness=1,
-        highlightbackground="#8A8A8A",
-        padx=12,
-        pady=5,
-        cursor="hand2",
-    )
-    b_sess.pack(side="right", padx=(0, 8))
-    _bind_win_button_hover(b_sess, "#FFFFFF", "#8A8A8A", "#E5F1FB", "#0078D7")
-    buttons.append(b_sess)
-
-    def _on_window_close():
-        if pnp_disabled or desc.device_kind != "KEYBOARD":
-            _choose(False, False)
-        else:
-            status_lbl.config(
-                text="Action required: Unplug the device or click Block / Allow / Trust above.",
-                fg="#C42B1C",
+        if btn_id == BTN_ID_ALLOW_SESSION:
+            ok, msg = trust_monitor.apply_user_decision(
+                desc,
+                allow=True,
+                persist=False,
+                prompt_uac=trust_monitor.auto_pnp_disable,
             )
+            if not ok:
+                footer_error = f"Session allow saved, but PnP re-enable failed ({msg})."
+                continue
+            return
 
-    root.protocol("WM_DELETE_WINDOW", _on_window_close)
+        if btn_id == BTN_ID_TRUST_PERM:
+            ok, msg = trust_monitor.apply_user_decision(
+                desc,
+                allow=True,
+                persist=True,
+                prompt_uac=trust_monitor.auto_pnp_disable,
+            )
+            if not ok:
+                footer_error = f"Saved trust, but PnP re-enable failed ({msg})."
+                continue
+            return
 
-    # Abort cleanly if device was unplugged while Tk widgets were being constructed
-    if dismiss_event.is_set():
-        with _prompt_lock:
-            if _active_prompt["root"] is root:
-                _active_prompt["root"] = None
-                _active_prompt["instance_id"] = None
-                _active_prompt["instance_ids"] = set()
-                _active_prompt["dismiss_event"] = None
-        root.destroy()
+        # Close [X] button on mouse / pre-disabled keyboard: dismiss without persisting
+        trust_monitor.apply_user_decision(
+            desc,
+            allow=False,
+            persist=False,
+            prompt_uac=False,
+        )
         return
-
-    # Configure style, DWM transition disable, and exact center geometry WHILE STILL WITHDRAWN
-    # (avoids layered-window ghost outline and post-show frame redraws)
-    root.update_idletasks()
-    x, y, w, h = _center_window_geometry(
-        max(510, root.winfo_reqwidth()),
-        root.winfo_reqheight(),
-        root.winfo_screenwidth(),
-        root.winfo_screenheight(),
-    )
-    root.geometry(f"{w}x{h}+{x}+{y}")
-    root.update_idletasks()
-    hwnd = _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False, prep_only=True)
-    root.deiconify()
-    root.update()
-    _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=True, prep_only=False)
-    root.focus_force()
-
-    poll_job = {"id": None, "ticks": 0}
-
-    def _poll_ui_events():
-        try:
-            if not root.winfo_exists():
-                return
-            if dismiss_event.is_set():
-                root.destroy()
-                return
-            while True:
-                try:
-                    kind, ok, msg = ui_results.get_nowait()
-                except queue.Empty:
-                    break
-                if kind == "BLOCK":
-                    if ok:
-                        print(
-                            f"[+] Hardware PnP driver disabled: {desc.instance_id}\n"
-                            f"    To re-enable later: python windows_agent\\device_trust.py --enable \"{desc.instance_id}\"",
-                            flush=True,
-                        )
-                        root.destroy()
-                        return
-                    if desc.device_kind == "KEYBOARD":
-                        print(f"[*] Keyboard kept in WH_KEYBOARD_LL software lockdown ({msg}).", flush=True)
-                        root.destroy()
-                        return
-                    _set_buttons_state("normal")
-                    status_lbl.config(
-                        text=f"Driver not blocked ({msg}). Click 'Block / Quarantine' and approve UAC, or [X] to dismiss.",
-                        fg="#C42B1C",
-                    )
-                elif kind == "ALLOW" and not ok:
-                    _set_buttons_state("normal")
-                    status_lbl.config(
-                        text=f"Saved trust, but PnP re-enable failed ({msg}).",
-                        fg="#C42B1C",
-                    )
-                else:
-                    root.destroy()
-                    return
-
-            poll_job["ticks"] += 1
-            if poll_job["ticks"] % 13 == 0 and hwnd and not _is_window_topmost(hwnd):
-                _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False, prep_only=False)
-            poll_job["id"] = root.after(150, _poll_ui_events)
-        except Exception:
-            poll_job["id"] = None
-
-    poll_job["id"] = root.after(150, _poll_ui_events)
-
-    try:
-        root.mainloop()
-    finally:
-        if poll_job["id"] is not None:
-            try:
-                root.after_cancel(poll_job["id"])
-            except Exception:
-                pass
-        with _prompt_lock:
-            if _active_prompt["root"] is root:
-                _active_prompt["root"] = None
-                _active_prompt["instance_id"] = None
-                _active_prompt["instance_ids"] = set()
-                _active_prompt["dismiss_event"] = None
 
 
 def _on_device_removed(_h_device, removed_instance_id):
@@ -1373,9 +1247,12 @@ def _on_device_removed(_h_device, removed_instance_id):
         active_id = _active_prompt.get("instance_id")
         active_ids = _active_prompt.get("instance_ids") or set()
         dismiss_ev = _active_prompt.get("dismiss_event")
+        hwnd = int(_active_prompt.get("hwnd") or 0)
         if dismiss_ev is not None and (rem_up == active_id or rem_up in active_ids):
-            # Thread-safe signal ONLY — never invoke Tk root.after() from _wndproc thread
             dismiss_ev.set()
+            if hwnd:
+                # Win32 PostMessageW is 100% thread-safe across threads
+                user32.PostMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL_BTN, 0)
 
 
 def _on_wake_or_unlock(reason: str):
@@ -1744,14 +1621,10 @@ def _approval_prompt_worker():
                 if gui_prompts_enabled and tk is not None:
                     _show_command_guard_dialog(payload)
             else:
-                if len(payload) == 4:
-                    desc, status, pnp_disabled, blocked_attempt = payload
-                else:
-                    desc, status, pnp_disabled = payload
-                    blocked_attempt = 0
+                desc, status, pnp_disabled = payload
                 still_relevant = True if trust_monitor is None else trust_monitor.is_instance_present_or_quarantined(desc)
                 if gui_prompts_enabled and tk is not None and still_relevant:
-                    _show_mouse_approval_dialog(desc, status, pnp_disabled, blocked_attempt=blocked_attempt)
+                    _show_mouse_approval_dialog(desc, status, pnp_disabled)
         except Exception as exc:
             print(f"[!] Approval prompt worker error ({kind}): {type(exc).__name__}: {exc}", flush=True)
         finally:
@@ -1762,79 +1635,49 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
     if process_guard is not None:
         process_guard.note_suspicious_input(f"untrusted_{desc.device_kind.lower()}")
     timestamp = time.strftime("%H:%M:%S")
-    is_blocked = (str(status).upper() == "BLOCKED")
-    blocked_attempt = 0
-    should_chime = False
-    if is_blocked:
-        blocked_attempt, should_chime = _record_blocked_reinsert(desc.instance_id)
-
     if pnp_disabled:
         mode = "PnP Device Disabled (Admin)"
     elif desc.device_kind == "KEYBOARD":
         mode = "Software Input Quarantine (WH_KEYBOARD_LL)"
     else:
         mode = "Alert Open (Clicking Block triggers Admin PnP Quarantine)"
-
-    if is_blocked:
-        print(f"\n[!] 🚨 [{timestamp}] BLOCKED {desc.transport} {desc.device_kind} RE-INSERTED (Attempt #{blocked_attempt})!", flush=True)
-    else:
-        print(f"\n[!] 🚨 [{timestamp}] UNTRUSTED {desc.transport} {desc.device_kind} DETECTED!", flush=True)
+    print(f"\n[!] 🚨 [{timestamp}] UNTRUSTED {desc.transport} {desc.device_kind} DETECTED!", flush=True)
     print(f"    ├─ Name: {desc.friendly_name}", flush=True)
     print(f"    ├─ VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}", flush=True)
     print(f"    ├─ Instance: {desc.instance_id}", flush=True)
     print(f"    └─ Quarantine: {mode}", flush=True)
 
-    if is_blocked:
-        if should_chime and not quiet_blocked_enabled:
-            threading.Thread(target=_play_blocked_alert_chime, daemon=True, name="spectre-blocked-chime").start()
-    else:
-        try:
-            winsound.MessageBeep(winsound.MB_ICONHAND)
-        except Exception:
-            pass
-
-    rule_id = "BLOCKED_DEVICE_REINSERTED" if is_blocked else "RULE_002_UNTRUSTED_HARDWARE_DEVICE"
-    decision = "BLOCK" if is_blocked else "QUARANTINE"
-    risk = (0.98 if desc.device_kind == "KEYBOARD" else 0.85) if is_blocked else (0.95 if desc.device_kind == "KEYBOARD" else 0.70)
-    extra_meta = {"blocked_attempt": blocked_attempt} if is_blocked else None
-    event_name = (
-        f"Blocked {desc.transport} {desc.device_kind} Re-inserted (Attempt #{blocked_attempt})"
-        if is_blocked
-        else f"Untrusted {desc.transport} {desc.device_kind}"
-    )
-    attack_desc = (
-        f"Permanently blocked {desc.transport} {desc.device_kind} re-inserted (Attempt #{blocked_attempt}): {desc.friendly_name} ({desc.vid_pid or 'N/A'})"
-        if is_blocked
-        else f"Untrusted {desc.transport} {desc.device_kind} quarantined: {desc.friendly_name} ({desc.vid_pid or 'N/A'})"
-    )
+    try:
+        winsound.MessageBeep(winsound.MB_ICONHAND)
+    except Exception:
+        pass
 
     emit_security_audit_event(
         source="HardwareTrustMonitor",
-        decision=decision,
-        rule_hits=[rule_id],
-        heuristic_risk=risk,
+        decision="QUARANTINE",
+        rule_hits=["RULE_002_UNTRUSTED_HARDWARE_DEVICE"],
+        heuristic_risk=0.95 if desc.device_kind == "KEYBOARD" else 0.70,
         analysis_coverage="WIN32_RAWINPUT_PNP_ALLOWLIST",
         target_window=desc.transport,
         target_file=desc.instance_id,
-        reasons=[f"{desc.friendly_name} ({desc.vid_pid or 'N/A'}) status={status} mode={mode}" + (f" attempt={blocked_attempt}" if is_blocked else "")],
-        extra=extra_meta,
+        reasons=[f"{desc.friendly_name} ({desc.vid_pid or 'N/A'}) status={status} mode={mode}"],
     )
 
     send_alert_to_dashboard(
-        attack_desc=attack_desc,
+        attack_desc=f"Untrusted {desc.transport} {desc.device_kind} quarantined: {desc.friendly_name} ({desc.vid_pid or 'N/A'})",
         speed_wpm=0,
-        name=event_name,
-        rule_id=rule_id,
+        name=f"Untrusted {desc.transport} {desc.device_kind}",
+        rule_id="RULE_002_UNTRUSTED_HARDWARE_DEVICE",
         target=desc.instance_id,
         action=f"QUARANTINED ({mode})",
-        decision=decision,
-        heuristic_risk=risk,
+        decision="QUARANTINE",
+        heuristic_risk=0.95 if desc.device_kind == "KEYBOARD" else 0.70,
         analysis_coverage="WIN32_RAWINPUT_PNP_ALLOWLIST",
     )
 
     if gui_prompts_enabled:
         try:
-            approval_queue.put_nowait(("DEVICE", (desc, status, pnp_disabled, blocked_attempt)))
+            approval_queue.put_nowait(("DEVICE", (desc, status, pnp_disabled)))
         except queue.Full:
             pass
 
@@ -1934,13 +1777,12 @@ def _on_runtime_behavior_alert(alert: BehaviorAlert):
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
 def main():
-    global trust_store, trust_monitor, command_guard, process_guard, gui_prompts_enabled, quiet_blocked_enabled, _main_hook_tid
+    global trust_store, trust_monitor, command_guard, process_guard, gui_prompts_enabled, _main_hook_tid
 
     parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
     parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
     parser.add_argument("--no-pnp", action="store_true", help="Disable Admin pnputil device disabling")
     parser.add_argument("--monitor-mice", action="store_true", help="Prompt on external mouse/dongle insertion without locking keyboard or touchpad")
-    parser.add_argument("--quiet-blocked", action="store_true", help="Disable the short warning chime when a permanently BLOCKED device is re-inserted")
     parser.add_argument("--background", action="store_true", help="Redirect logs to file for silent background execution")
     parser.add_argument("--install-service", action="store_true", help="Install silent auto-start background service (Highest privileges)")
     parser.add_argument("--no-start", action="store_true", help="Used with --install-service to skip immediate start")
@@ -1973,7 +1815,6 @@ def main():
         sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
-    quiet_blocked_enabled = bool(args.quiet_blocked)
     shared_allow_broker = AllowOnceBroker(on_spawn_grace_armed=send_allow_once_arm_to_daemon)
     command_guard = PreEnterCommandGuard(
         enable_file_guard=True,
