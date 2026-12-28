@@ -186,8 +186,49 @@ _PS_CAPABILITY_RULES = [
 _BAT_RULES = [
     ("CAP_BAT_DESTRUCTIVE_WIPE", re.compile(r"\bdel\s+/[fsq]{1,4}\s+/[fsq]{1,4}\b|\brm(?:dir)?\s+/[sq]{1,2}\b.*?(?:c:\\|%?userprofile%|%?appdata%)|\bvssadmin\s+delete\s+shadows\b|\bbcdedit\s+/set.*recoveryenabled\s+no\b|\bcipher\s+/w:", re.I)),
     ("CAP_BAT_LOLBIN_DROP", re.compile(r"\bcertutil\b.*(?:-urlcache|-decode)\b|\bbitsadmin\b.*/transfer\b|\bmshta\s+https?://|\bregsvr32\b.*/i:https?://|\bwmic\s+process\s+call\s+create\b", re.I)),
-    ("CAP_BAT_TAMPER_OR_PERSIST", re.compile(r"\bnetsh\s+(?:advfirewall\s+set\s+allprofiles\s+state\s+off|wlan\s+show\b.*key\s*=\s*clear|interface\s+set\s+interface\b.*?\bdisable\b)|\bschtasks\s+/create\b|\breg\s+(?:add\s+.*\\CurrentVersion\\Run|save\s+hklm\\(?:sam|system|security))\b|\bfor\s+/f\b.*?(?:curl|iwr|powershell|mshta|certutil)\b", re.I)),
+    ("CAP_BAT_TAMPER_OR_PERSIST", re.compile(r"\bnetsh\s+(?:advfirewall\s+set\s+allprofiles\s+state\s+off|wlan\s+show\b.*key\s*=\s*clear|interface\s+set\s+interface\b.*?\bdisable\b)|\bschtasks\s+/create\b|\breg\s+(?:add\s+.*\\CurrentVersion\\Run|save\s+hklm\\(?:sam|system|security))\b|\bfor\s+/f\b.*?\b(?:curl|iwr|mshta|certutil)\b", re.I)),
 ]
+_BAT_FOR_PS_LINE_RE = re.compile(r"\bfor\s+/f\b.*?\b(?:powershell|pwsh)(?:\.exe)?\b(.*)$", re.I)
+_BAT_FOR_PS_SUSPICIOUS_RE = re.compile(
+    r"(?:-(?:enc|encodedcommand|ec)\b|-w(?:indowstyle)?\s*(?:hidden|1\b)|-(?:executionpolicy|ep)\s+bypass\b|"
+    r"\b(?:iex|invoke-expression|iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|"
+    r"frombase64string|scriptblock|add-type|set-mppreference|add-mppreference|disable-netadapter|"
+    r"net\.webclient|tcpclient|wscript\.shell|new-scheduledtask|register-scheduledtask|schtasks\s+/create|"
+    r"reg\s+add|remove-item\b[^\r\n]*-recurse|set-content|out-file|add-content|bitstransfer)\b|"
+    r"-verb\s+runas\b|https?://|\[char\]\s*\d+|\$env:comspec\s*\[)",
+    re.I,
+)
+_WINREG_PERSISTENCE_MARKERS = (
+    "currentversion\\run",
+    "runonce",
+    "runservices",
+    "policies\\explorer\\run",
+    "winlogon",
+    "user shell folders",
+    "shell folders",
+    "image file execution options",
+    "command processor",
+    "appinit_dlls",
+    "userinit",
+    "safeboot",
+    "bootexecute",
+    "control\\session manager",
+    "currentcontrolset\\services",
+    "\\environment",
+)
+
+
+def _has_suspicious_batch_for_powershell(text: str) -> bool:
+    """
+    Returns True only when a Batch `for /f` invokes PowerShell/pwsh with risky
+    execution, download, encoding, bypass, tamper, or write indicators.
+    Read-only queries (e.g. Get-CimInstance Win32_DeviceGuard) do not trigger.
+    """
+    for line in (text or "").splitlines():
+        m = _BAT_FOR_PS_LINE_RE.search(line)
+        if m and _BAT_FOR_PS_SUSPICIOUS_RE.search(m.group(1) or ""):
+            return True
+    return False
 # WSH / VBS / JS / HTA rules: strictly separate visible process launch, hidden execution, shell invocation, window activation, and synthetic input
 _VBS_WSH_RULES = [
     ("CAP_WSH_HIDDEN_EXEC", re.compile(r"(?:WScript\.Shell|ActiveXObject\s*\(\s*['\"]WScript\.Shell['\"]\)).*?\.(?:Run|Exec)\b[^\r\n;:]*,\s*0\b|\bShell\.Application\b.*?\.ShellExecute\b[^\r\n;:]*,\s*0\b", re.I | re.S)),
@@ -780,11 +821,15 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
     func_name_to_scopes: Dict[str, Set[str]] = {}
     calls_by_scope: Dict[str, Set[str]] = {}
     loop_calls_by_scope: Dict[str, Set[str]] = {}
+    all_str_literals: List[str] = []
+    winreg_open_keys: List[Optional[str]] = []
+    winreg_set_calls: List[str] = []
 
     def _inspect_string_literal(val: str) -> None:
         if not val:
             return
         low_val = val.lower()
+        all_str_literals.append(low_val.replace("/", "\\"))
         if _WEBHOOK_URL_RE.search(val):
             _add("CAP_NETWORK_EXFIL", "webhook_url")
             net_scopes.add("<literal>")
@@ -952,8 +997,17 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
                 if resolved.endswith((".connect", ".connect_ex")):
                     _add("CAP_SOCKET_CONNECT", resolved)
                 _add("CAP_NETWORK_EXFIL", resolved)
+            if _matches_api(resolved, ("winreg.openkey", "winreg.openkeyex", "winreg.createkey", "winreg.createkeyex")):
+                key_arg = _eval_py_const_str(node.args[1], str_env) if len(node.args) >= 2 else None
+                if key_arg is None:
+                    for kw_n in node.keywords:
+                        if kw_n.arg == "sub_key":
+                            key_arg = _eval_py_const_str(kw_n.value, str_env)
+                            break
+                winreg_open_keys.append(key_arg)
             if _matches_api(resolved, ("winreg.setvalue", "winreg.setvalueex")):
-                _add("CAP_OS_PERSISTENCE", resolved)
+                winreg_set_calls.append(resolved)
+                _add("CAP_WINREG_MOD", resolved)
             if resolved.startswith("subprocess."):
                 for kw in node.keywords:
                     if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
@@ -983,6 +1037,24 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
         return False
 
     reasons: List[str] = []
+    warn_reasons: List[str] = []
+    if winreg_set_calls and "CAP_OS_PERSISTENCE" not in caps:
+        joined_norm_literals = "\n".join(all_str_literals)
+        has_persist_marker = any(m in joined_norm_literals for m in _WINREG_PERSISTENCE_MARKERS)
+        has_open_persist = any(
+            k is not None and any(m in k.lower().replace("/", "\\") for m in _WINREG_PERSISTENCE_MARKERS)
+            for k in winreg_open_keys
+        )
+        has_untrusted_ctx = bool(
+            decode_fetch_scopes
+            or "CAP_NETWORK_EXFIL" in caps
+            or (exec_eval_scopes and decode_fetch_scopes)
+        )
+        if has_persist_marker or has_open_persist or has_untrusted_ctx:
+            _add("CAP_OS_PERSISTENCE", winreg_set_calls[0])
+        elif not (winreg_open_keys and all(k is not None for k in winreg_open_keys)):
+            warn_reasons.append("Python modifies Windows registry key whose target path cannot be statically verified")
+
     if exec_eval_scopes and (decode_fetch_scopes or "CAP_NETWORK_EXFIL" in caps):
         _add("CAP_DYNAMIC_OBFUSCATED_EXEC", "exec/import+decode_or_fetch")
         reasons.append("Obfuscated dynamic execution (base64/zlib/network + eval/exec/import)")
@@ -1050,13 +1122,21 @@ def analyze_python_ast(source: str, file_path: str = "<script>") -> FileCapabili
         else:
             reasons.append("Hardware media capability: Script accesses Webcam or Microphone APIs")
 
-    risk = min(0.95, 0.72 + 0.08 * max(0, len(reasons) - 1)) if reasons else 0.05
+    if reasons:
+        risk = min(0.95, 0.72 + 0.08 * max(0, len(reasons) - 1))
+        out_reasons = reasons
+    elif warn_reasons:
+        risk = 0.40
+        out_reasons = warn_reasons
+    else:
+        risk = 0.05
+        out_reasons = []
     return finalize_assessment(
         FileCapabilityAssessment(
             file_path=file_path,
             action=classify_risk_decision(risk),
             capabilities={k: sorted(v) for k, v in caps.items()},
-            reasons=reasons,
+            reasons=out_reasons,
             rule_hits=sorted(caps.keys()),
             ml_score=None,
             heuristic_risk=risk,
@@ -1997,6 +2077,10 @@ def _analyze_batch_tokens(
             caps[cap_name] = ["matched"]
             rule_hits.append(cap_name)
             reasons.append(f"{cap_name}: {_SCRIPT_CAP_DESCRIPTIONS.get(cap_name, cap_name)}")
+    if "CAP_BAT_TAMPER_OR_PERSIST" not in caps and _has_suspicious_batch_for_powershell(full_norm):
+        caps["CAP_BAT_TAMPER_OR_PERSIST"] = ["for_f_powershell_risky"]
+        rule_hits.append("CAP_BAT_TAMPER_OR_PERSIST")
+        reasons.append(f"CAP_BAT_TAMPER_OR_PERSIST: {_SCRIPT_CAP_DESCRIPTIONS['CAP_BAT_TAMPER_OR_PERSIST']}")
 
     if command_evaluator is not None:
         full_act, _, full_r = command_evaluator(full_norm[:8192])
@@ -2180,6 +2264,10 @@ class SavedFileCapabilityGuard:
                 rule_hits.append(cap_name)
                 desc = _SCRIPT_CAP_DESCRIPTIONS.get(cap_name, cap_name)
                 reasons.append(f"{cap_name}: {desc}")
+        if ext_low in (".bat", ".cmd") and "CAP_BAT_TAMPER_OR_PERSIST" not in caps and _has_suspicious_batch_for_powershell(joined):
+            caps["CAP_BAT_TAMPER_OR_PERSIST"] = ["for_f_powershell_risky"]
+            rule_hits.append("CAP_BAT_TAMPER_OR_PERSIST")
+            reasons.append(f"CAP_BAT_TAMPER_OR_PERSIST: {_SCRIPT_CAP_DESCRIPTIONS['CAP_BAT_TAMPER_OR_PERSIST']}")
 
         if is_wsh and not rule_hits and _WSH_INFO_PROCESS_EXEC_RE.search(joined):
             caps["CAP_WSH_PROCESS_EXEC"] = ["visible_exec"]

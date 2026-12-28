@@ -449,6 +449,19 @@ def _remediation_worker():
         finally:
             remediation_queue.task_done()
 
+def _compute_burst_metrics(history_ts, trigger_count: int = BURST_TRIGGER_COUNT):
+    """Computes average inter-key delta (sec) and estimated WPM over the active burst slice only."""
+    ts_list = list(history_ts)[-(max(1, int(trigger_count)) + 1):]
+    deltas = [
+        ts_list[i] - ts_list[i - 1]
+        for i in range(1, len(ts_list))
+        if 0.0 <= (ts_list[i] - ts_list[i - 1]) < 2.0
+    ]
+    dt_avg = max(0.001, (sum(deltas) / len(deltas)) if deltas else 0.001)
+    speed_wpm = int((1.0 / dt_avg) * 12)
+    return dt_avg, speed_wpm
+
+
 # ---------------------------------------------------------------------------
 # Low-Level Keyboard Hook Callback (Strictly Non-Blocking)
 # ---------------------------------------------------------------------------
@@ -462,11 +475,13 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
         if wParam in (WM_KEYUP, WM_SYSKEYUP):
             pressed_vks.discard(vk)
         elif wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-            now = time.time()
+            now = time.monotonic()
 
-            if pressed_vks and len(key_history) > 0 and (now - key_history[-1]) > 2.0:
-                # Clear stale key-down states missed across UAC/LockScreen focus transitions
+            if len(key_history) > 0 and (now - key_history[-1]) > 2.0:
+                # Clear stale key-down states and old idle timestamps across focus/idle gaps
                 pressed_vks.clear()
+                key_history.clear()
+                burst_count = 0
 
             # Ignore OS key auto-repeat while a physical key is held down
             is_autorepeat = vk in pressed_vks
@@ -489,7 +504,7 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
                 verdict = command_guard.handle_key_down(
                     vk,
                     pressed_vks,
-                    now=time.monotonic(),
+                    now=now,
                     is_autorepeat=is_autorepeat,
                     scan_code=int(kb_struct.scanCode),
                 )
@@ -517,8 +532,7 @@ def low_level_keyboard_handler(nCode, wParam, lParam):
                 key_history.append(now)
 
                 if burst_count >= BURST_TRIGGER_COUNT:
-                    dt_avg = max(0.001, (now - key_history[0]) / max(1, len(key_history) - 1))
-                    speed_wpm = int((1.0 / dt_avg) * 12)
+                    dt_avg, speed_wpm = _compute_burst_metrics(key_history, BURST_TRIGGER_COUNT)
 
                     suppress_until = now + SUPPRESSION_WINDOW_SEC
                     total_attacks_blocked += 1
@@ -662,7 +676,7 @@ def run_suppression_loop():
     """Continuously closes Windows Run (#32770) during active keystroke suppression windows."""
     while True:
         try:
-            if time.time() < suppress_until:
+            if time.monotonic() < suppress_until:
                 neutralize_windows_run_dialog()
             time.sleep(0.25)
         except Exception:
@@ -1514,7 +1528,7 @@ def main():
 [*] Pre-ENTER Model: loaded={command_guard.classifier.loaded} ({len(command_guard.classifier.weights)} features)
 [*] Defense Layers:
     1. Hardware Trust (Raw Input hDevice + USB/BT/ACPI PnP Parent Check)
-    2. Pre-ENTER Command + Static Script Guard (Python AST; Regex Partial PS1/VBS/BAT)
+    2. Pre-ENTER Command + Static Script Guard (PS AST / Python AST / WSH & Batch Lexical)
     3. Keystroke Burst Guard (<30ms median / alternating-cadence filter)
     4. 100ms PID-Diff Process WatchGuard (Decoded LOLBins + C2 Socket Trap)
     5. Sleep/Wake & Session-Unlock Auto-Rehook + Device Re-Audit

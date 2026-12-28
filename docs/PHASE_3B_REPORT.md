@@ -24,7 +24,7 @@
 1. **Windows Filesystem Watcher (`WindowsFileSystemWatcher` via overlapped `ReadDirectoryChangesW`):**
    - Watches scoped user/staging/Startup directories (`Desktop`, `Documents`, `Downloads`, `OneDrive\Desktop`, `OneDrive\Documents`, `Startup`, `%TEMP%/%TMP%`) asynchronously with `CancelIoEx + GetOverlappedResult(..., True)` teardown safety so stacked kernel IRPs complete before stack cleanup.
    - Parses variable-length `FILE_NOTIFY_INFORMATION` records and pairs `RENAMED_OLD` + `RENAMED_NEW` into unified `RENAMED` metadata (`ext_before`, `ext_after`, `zone`, `path_sha256`).
-   - Ignores Spectre's own runtime log files via `_SELF_LOG_PATH_TOKENS` and counts kernel `ERROR_NOTIFY_ENUM_DIR` overflows in `fs_overflow_count`.
+   - Ignores Spectre's own runtime log files via strict canonical path checks against `_SPECTRE_LOGS_DIR` (`logs/`) and `_SPECTRE_USER_VAULT_DIR` (`~/.spectre`), and counts kernel `ERROR_NOTIFY_ENUM_DIR` overflows in `fs_overflow_count`.
 2. **Windows Registry Persistence Watcher (`WindowsRegistryMonitor` via `RegNotifyChangeKeyValue` + `winreg`):**
    - Event-driven notifications across `HKCU`/`HKLM` `Run`, `RunOnce`, `Policies\Explorer\Run`, `User Shell Folders` (`Startup`/`Common Startup`), and `Environment` (`UserInitMprLogonScript`/`ComSpec`).
    - Computes strict `METADATA_ONLY` value metadata (`value_sha256`, `value_length`, generic category `value_hint`) — never retains raw registry strings or secrets.
