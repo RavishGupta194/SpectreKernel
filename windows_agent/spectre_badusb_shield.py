@@ -313,8 +313,44 @@ trust_monitor = None
 command_guard = None
 process_guard = None
 gui_prompts_enabled = True
+quiet_blocked_enabled = False
+BLOCKED_CHIME_COOLDOWN_SEC = 20.0
+_blocked_reinsert_lock = threading.Lock()
+_blocked_reinsert_counts = {}
+_blocked_chime_last_ts = {}
 _prompt_lock = threading.Lock()
 _active_prompt = {"root": None, "instance_id": None, "instance_ids": set(), "dismiss_event": None}
+
+
+def _record_blocked_reinsert(instance_id: str, now: Optional[float] = None, cooldown_sec: float = BLOCKED_CHIME_COOLDOWN_SEC):
+    """Tracks repeat insertions of a permanently BLOCKED device and gates the alert chime via cooldown."""
+    key = (instance_id or "UNKNOWN").upper()
+    ts = time.monotonic() if now is None else float(now)
+    with _blocked_reinsert_lock:
+        if len(_blocked_reinsert_counts) >= 256:
+            _blocked_reinsert_counts.clear()
+            _blocked_chime_last_ts.clear()
+        attempt = _blocked_reinsert_counts.get(key, 0) + 1
+        _blocked_reinsert_counts[key] = attempt
+        last_ts = _blocked_chime_last_ts.get(key)
+        should_chime = (last_ts is None) or ((ts - last_ts) >= cooldown_sec)
+        if should_chime:
+            _blocked_chime_last_ts[key] = ts
+    return attempt, should_chime
+
+
+def _play_blocked_alert_chime():
+    """Plays a short (~0.7s) 3-tone warning chime for permanently BLOCKED devices (non-looping)."""
+    try:
+        for idx, (freq, dur_ms) in enumerate(((988, 160), (740, 160), (988, 260))):
+            winsound.Beep(freq, dur_ms)
+            if idx < 2:
+                time.sleep(0.07)
+    except Exception:
+        try:
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            pass
 _main_hook_tid = 0
 _dashboard_tx_queue = queue.Queue(maxsize=64)
 _dashboard_tx_started = False
@@ -744,6 +780,7 @@ def _build_device_dialog_spec(
     siblings: list,
     is_admin_flag: bool,
     auto_pnp_disable: bool,
+    blocked_attempt: int = 0,
 ) -> dict:
     """Builds native Windows-style copy, severity palette, warnings, and detail rows."""
     sibling_kinds = sorted({s.device_kind for s in siblings})
@@ -753,8 +790,9 @@ def _build_device_dialog_spec(
         "USB_NET": "Network Adapter",
     }
     kind_label = kind_label_map.get(desc.device_kind, desc.device_kind.title())
+    is_blocked = (str(status).upper() == "BLOCKED")
     is_composite_kbd = ("MOUSE" in sibling_kinds and "KEYBOARD" in sibling_kinds)
-    is_critical = (desc.device_kind in ("KEYBOARD", "USB_NET") or clone_risk or is_composite_kbd)
+    is_critical = (is_blocked or desc.device_kind in ("KEYBOARD", "USB_NET") or clone_risk or is_composite_kbd)
 
     if is_critical:
         accent_bar = "#C42B1C"
@@ -786,6 +824,11 @@ def _build_device_dialog_spec(
         quarantine_text = "Device held pending your approval."
 
     warnings = []
+    if is_blocked:
+        if blocked_attempt > 0:
+            warnings.append(f"Permanently blocked device re-inserted (Attempt #{blocked_attempt} this session).")
+        else:
+            warnings.append("This device is permanently blocked on this PC.")
     if is_composite_kbd:
         warnings.append("Composite dongle exposes a HID KEYBOARD interface alongside mouse input.")
     if clone_risk:
@@ -799,14 +842,27 @@ def _build_device_dialog_spec(
         ("VID:PID", desc.vid_pid or "N/A"),
         ("Status", status),
     ]
+    if is_blocked and blocked_attempt > 0:
+        details.append(("Attempt", f"#{blocked_attempt} (this session)"))
     if len(siblings) > 1:
         details.append(("Interfaces", f"{len(siblings)} ({', '.join(sibling_kinds)} — single decision applies to all)"))
     details.append(("Instance ID", desc.instance_id))
 
+    if is_blocked:
+        heading = (
+            f"Blocked {desc.transport} {kind_label} re-inserted (Attempt #{blocked_attempt})"
+            if blocked_attempt > 0
+            else f"Blocked {desc.transport} {kind_label} re-inserted"
+        )
+        subtitle = "This device was previously blocked permanently and remains disabled."
+    else:
+        heading = f"Untrusted {desc.transport} {kind_label} detected"
+        subtitle = "Do you want to allow this external device to connect to this PC?"
+
     return {
         "title": "SpectreKernel Security",
-        "heading": f"Untrusted {desc.transport} {kind_label} detected",
-        "subtitle": "Do you want to allow this external device to connect to this PC?",
+        "heading": heading,
+        "subtitle": subtitle,
         "quarantine_text": quarantine_text,
         "warnings": warnings,
         "details": details,
@@ -947,7 +1003,7 @@ def _bind_win_button_hover(btn, base_bg: str, base_bd: str, hover_bg: str, hover
     btn.bind("<Leave>", _on_leave)
 
 
-def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
+def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disabled: bool, blocked_attempt: int = 0):
     """
     Displays a native Windows-style centered topmost approval dialog for an untrusted
     external device. Requires mouse/touchpad clicks only so users can approve/block
@@ -967,6 +1023,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         siblings=siblings,
         is_admin_flag=is_admin(),
         auto_pnp_disable=trust_monitor.auto_pnp_disable,
+        blocked_attempt=blocked_attempt,
     )
 
     root = tk.Tk()
@@ -1687,10 +1744,14 @@ def _approval_prompt_worker():
                 if gui_prompts_enabled and tk is not None:
                     _show_command_guard_dialog(payload)
             else:
-                desc, status, pnp_disabled = payload
+                if len(payload) == 4:
+                    desc, status, pnp_disabled, blocked_attempt = payload
+                else:
+                    desc, status, pnp_disabled = payload
+                    blocked_attempt = 0
                 still_relevant = True if trust_monitor is None else trust_monitor.is_instance_present_or_quarantined(desc)
                 if gui_prompts_enabled and tk is not None and still_relevant:
-                    _show_mouse_approval_dialog(desc, status, pnp_disabled)
+                    _show_mouse_approval_dialog(desc, status, pnp_disabled, blocked_attempt=blocked_attempt)
         except Exception as exc:
             print(f"[!] Approval prompt worker error ({kind}): {type(exc).__name__}: {exc}", flush=True)
         finally:
@@ -1701,49 +1762,79 @@ def _on_untrusted_hardware(desc: DeviceDescriptor, status: str, pnp_disabled: bo
     if process_guard is not None:
         process_guard.note_suspicious_input(f"untrusted_{desc.device_kind.lower()}")
     timestamp = time.strftime("%H:%M:%S")
+    is_blocked = (str(status).upper() == "BLOCKED")
+    blocked_attempt = 0
+    should_chime = False
+    if is_blocked:
+        blocked_attempt, should_chime = _record_blocked_reinsert(desc.instance_id)
+
     if pnp_disabled:
         mode = "PnP Device Disabled (Admin)"
     elif desc.device_kind == "KEYBOARD":
         mode = "Software Input Quarantine (WH_KEYBOARD_LL)"
     else:
         mode = "Alert Open (Clicking Block triggers Admin PnP Quarantine)"
-    print(f"\n[!] 🚨 [{timestamp}] UNTRUSTED {desc.transport} {desc.device_kind} DETECTED!", flush=True)
+
+    if is_blocked:
+        print(f"\n[!] 🚨 [{timestamp}] BLOCKED {desc.transport} {desc.device_kind} RE-INSERTED (Attempt #{blocked_attempt})!", flush=True)
+    else:
+        print(f"\n[!] 🚨 [{timestamp}] UNTRUSTED {desc.transport} {desc.device_kind} DETECTED!", flush=True)
     print(f"    ├─ Name: {desc.friendly_name}", flush=True)
     print(f"    ├─ VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}", flush=True)
     print(f"    ├─ Instance: {desc.instance_id}", flush=True)
     print(f"    └─ Quarantine: {mode}", flush=True)
 
-    try:
-        winsound.MessageBeep(winsound.MB_ICONHAND)
-    except Exception:
-        pass
+    if is_blocked:
+        if should_chime and not quiet_blocked_enabled:
+            threading.Thread(target=_play_blocked_alert_chime, daemon=True, name="spectre-blocked-chime").start()
+    else:
+        try:
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            pass
+
+    rule_id = "BLOCKED_DEVICE_REINSERTED" if is_blocked else "RULE_002_UNTRUSTED_HARDWARE_DEVICE"
+    decision = "BLOCK" if is_blocked else "QUARANTINE"
+    risk = (0.98 if desc.device_kind == "KEYBOARD" else 0.85) if is_blocked else (0.95 if desc.device_kind == "KEYBOARD" else 0.70)
+    extra_meta = {"blocked_attempt": blocked_attempt} if is_blocked else None
+    event_name = (
+        f"Blocked {desc.transport} {desc.device_kind} Re-inserted (Attempt #{blocked_attempt})"
+        if is_blocked
+        else f"Untrusted {desc.transport} {desc.device_kind}"
+    )
+    attack_desc = (
+        f"Permanently blocked {desc.transport} {desc.device_kind} re-inserted (Attempt #{blocked_attempt}): {desc.friendly_name} ({desc.vid_pid or 'N/A'})"
+        if is_blocked
+        else f"Untrusted {desc.transport} {desc.device_kind} quarantined: {desc.friendly_name} ({desc.vid_pid or 'N/A'})"
+    )
 
     emit_security_audit_event(
         source="HardwareTrustMonitor",
-        decision="QUARANTINE",
-        rule_hits=["RULE_002_UNTRUSTED_HARDWARE_DEVICE"],
-        heuristic_risk=0.95 if desc.device_kind == "KEYBOARD" else 0.70,
+        decision=decision,
+        rule_hits=[rule_id],
+        heuristic_risk=risk,
         analysis_coverage="WIN32_RAWINPUT_PNP_ALLOWLIST",
         target_window=desc.transport,
         target_file=desc.instance_id,
-        reasons=[f"{desc.friendly_name} ({desc.vid_pid or 'N/A'}) status={status} mode={mode}"],
+        reasons=[f"{desc.friendly_name} ({desc.vid_pid or 'N/A'}) status={status} mode={mode}" + (f" attempt={blocked_attempt}" if is_blocked else "")],
+        extra=extra_meta,
     )
 
     send_alert_to_dashboard(
-        attack_desc=f"Untrusted {desc.transport} {desc.device_kind} quarantined: {desc.friendly_name} ({desc.vid_pid or 'N/A'})",
+        attack_desc=attack_desc,
         speed_wpm=0,
-        name=f"Untrusted {desc.transport} {desc.device_kind}",
-        rule_id="RULE_002_UNTRUSTED_HARDWARE_DEVICE",
+        name=event_name,
+        rule_id=rule_id,
         target=desc.instance_id,
         action=f"QUARANTINED ({mode})",
-        decision="QUARANTINE",
-        heuristic_risk=0.95 if desc.device_kind == "KEYBOARD" else 0.70,
+        decision=decision,
+        heuristic_risk=risk,
         analysis_coverage="WIN32_RAWINPUT_PNP_ALLOWLIST",
     )
 
     if gui_prompts_enabled:
         try:
-            approval_queue.put_nowait(("DEVICE", (desc, status, pnp_disabled)))
+            approval_queue.put_nowait(("DEVICE", (desc, status, pnp_disabled, blocked_attempt)))
         except queue.Full:
             pass
 
@@ -1843,12 +1934,13 @@ def _on_runtime_behavior_alert(alert: BehaviorAlert):
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
 def main():
-    global trust_store, trust_monitor, command_guard, process_guard, gui_prompts_enabled, _main_hook_tid
+    global trust_store, trust_monitor, command_guard, process_guard, gui_prompts_enabled, quiet_blocked_enabled, _main_hook_tid
 
     parser = argparse.ArgumentParser(description="SpectreKernel Windows BadUSB & Device Trust Shield")
     parser.add_argument("--no-gui", action="store_true", help="Disable mouse-clickable approval popups")
     parser.add_argument("--no-pnp", action="store_true", help="Disable Admin pnputil device disabling")
     parser.add_argument("--monitor-mice", action="store_true", help="Prompt on external mouse/dongle insertion without locking keyboard or touchpad")
+    parser.add_argument("--quiet-blocked", action="store_true", help="Disable the short warning chime when a permanently BLOCKED device is re-inserted")
     parser.add_argument("--background", action="store_true", help="Redirect logs to file for silent background execution")
     parser.add_argument("--install-service", action="store_true", help="Install silent auto-start background service (Highest privileges)")
     parser.add_argument("--no-start", action="store_true", help="Used with --install-service to skip immediate start")
@@ -1881,6 +1973,7 @@ def main():
         sys.exit(0)
 
     gui_prompts_enabled = not args.no_gui
+    quiet_blocked_enabled = bool(args.quiet_blocked)
     shared_allow_broker = AllowOnceBroker(on_spawn_grace_armed=send_allow_once_arm_to_daemon)
     command_guard = PreEnterCommandGuard(
         enable_file_guard=True,
