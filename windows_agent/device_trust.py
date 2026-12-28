@@ -82,6 +82,8 @@ WTS_SESSION_UNLOCK = 0x8
 NOTIFY_FOR_THIS_SESSION = 0
 
 NET_CLASS_GUID = "{4D36E972-E325-11CE-BFC1-08002BE10318}"
+KEYBOARD_CLASS_GUID = "{4D36E96B-E325-11CE-BFC1-08002BE10318}"
+MOUSE_CLASS_GUID = "{4D36E96F-E325-11CE-BFC1-08002BE10318}"
 CM_GETIDLIST_FILTER_CLASS = 0x00000200
 CM_GETIDLIST_FILTER_PRESENT = 0x00000100
 CM_DRP_DEVICEDESC = 0x00000001
@@ -705,6 +707,55 @@ def enumerate_usb_network_adapters() -> List[DeviceDescriptor]:
     return adapters
 
 
+def enumerate_disabled_external_hid_devices(monitor_mice: bool = False) -> List[DeviceDescriptor]:
+    """
+    Finds currently-present external Keyboard (and optionally Mouse) devnodes that are
+    PnP-disabled (CM_PROB_DISABLED = 22), including auto-quarantined devices left disabled
+    across agent restarts without a persisted BLOCK decision.
+    """
+    if not IS_WINDOWS:
+        return []
+    class_specs = [(KEYBOARD_CLASS_GUID, "KEYBOARD")]
+    if monitor_mice:
+        class_specs.append((MOUSE_CLASS_GUID, "MOUSE"))
+
+    flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+    found: List[DeviceDescriptor] = []
+    for class_guid, kind in class_specs:
+        sz = wintypes.ULONG(0)
+        rc = _cfgmgr32.CM_Get_Device_ID_List_SizeW(ctypes.byref(sz), ctypes.c_wchar_p(class_guid), flags)
+        if rc != 0 or sz.value <= 1:
+            continue
+        buf = (ctypes.c_wchar * sz.value)()
+        rc2 = _cfgmgr32.CM_Get_Device_ID_ListW(ctypes.c_wchar_p(class_guid), buf, sz.value, flags)
+        if rc2 != 0:
+            continue
+        raw = ctypes.wstring_at(buf, sz.value)
+        for inst in (x for x in raw.split("\x00") if x):
+            inst_up = inst.upper()
+            if not is_device_pnp_disabled(inst_up):
+                continue
+            chain = get_pnp_parent_chain(inst_up)
+            transport = classify_transport(chain)
+            if transport == "INTERNAL":
+                continue
+            vid, pid = extract_vid_pid(" ".join((inst_up,) + chain))
+            found.append(
+                DeviceDescriptor(
+                    instance_id=inst_up,
+                    device_kind=kind,
+                    transport=transport,
+                    vid=vid,
+                    pid=pid,
+                    friendly_name=get_pnp_friendly_name(inst_up),
+                    parent_chain=chain,
+                    usb_parent_id=extract_usb_parent_id(chain),
+                    bt_identity=extract_bt_identity(chain),
+                )
+            )
+    return found
+
+
 def is_device_pnp_disabled(instance_id: str) -> bool:
     """Checks via cfgmgr32 whether a PnP device currently has CM_PROB_DISABLED (22)."""
     if not IS_WINDOWS or not instance_id:
@@ -1157,6 +1208,14 @@ class HardwareTrustMonitor:
                 )
             for inst, tracked in self._pnp_tracked_descriptors.items():
                 candidates.setdefault(inst.upper(), tracked)
+
+        # Also recover any present external HID device left PnP-disabled from a prior run
+        for disc in enumerate_disabled_external_hid_devices(monitor_mice=self.monitor_mice):
+            inst_up = disc.instance_id.upper()
+            if inst_up not in candidates:
+                candidates[inst_up] = disc
+                with self._lock:
+                    self._pnp_tracked_descriptors.setdefault(inst_up, disc)
 
         removed_to_notify: List[DeviceDescriptor] = []
         arrived_to_notify: List[Tuple[DeviceDescriptor, str, bool]] = []
