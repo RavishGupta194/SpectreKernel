@@ -1253,6 +1253,7 @@ class PowerShellAstWorker:
                 self.start_async()
                 return None
         with self._lock:
+            was_cold = self._proc is None or self._proc.poll() is not None
             if not self._spawn_locked():
                 return None
             proc = self._proc
@@ -1274,7 +1275,10 @@ class PowerShellAstWorker:
                 self.stop()
                 return None
 
-            deadline = time.monotonic() + max(0.05, float(timeout_sec))
+            wait_timeout = float(timeout_sec)
+            if was_cold and allow_cold_start:
+                wait_timeout = max(wait_timeout, 5.0)
+            deadline = time.monotonic() + max(0.05, wait_timeout)
             while True:
                 rem = deadline - time.monotonic()
                 if rem <= 0:

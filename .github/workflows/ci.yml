@@ -38,6 +38,7 @@ jobs:
           python tests/test_payload_corpus.py
           python tests/test_step3_guards.py
           python tests/test_phase2_static_ast.py
+          python tests/test_phase3_corpus_daemon.py
 
       - name: Run Linux-oriented daemon & adversarial suites
         if: matrix.os == 'ubuntu-latest'
@@ -49,9 +50,12 @@ jobs:
           python tests/test_reverse_shell.py
           python tests/test_extreme_adversarial.py
 
-      - name: Run Windows reliability suite
+      - name: Run Windows reliability & Phase 3A correlation suites
         if: matrix.os == 'windows-latest'
-        run: python tests/test_phase1_reliability.py
+        shell: bash
+        run: |
+          python tests/test_phase1_reliability.py
+          python tests/test_phase3_correlation.py
 
   frontend-build:
     name: Build Website & SOC Dashboard

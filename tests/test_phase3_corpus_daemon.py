@@ -81,6 +81,9 @@ def _infer_windows_spawn_image(commands: list[str]) -> str:
 
 def test_shield_daemon_http_and_audit_pipeline():
     """[REAL_HTTP+MOCKED_ARRIVAL] _on_runtime_correlation_alert -> JSONL METADATA_ONLY + /api/v1/event."""
+    if not IS_WINDOWS:
+        return ("SKIP", "Requires Windows host for shield Win32/winsound imports")
+
     import daemon.spectre_engine as se
     import spectre_badusb_shield as shield
 
