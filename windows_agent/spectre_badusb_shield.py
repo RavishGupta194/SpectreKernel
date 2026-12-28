@@ -240,12 +240,49 @@ HOOKPROC = ctypes.WINFUNCTYPE(
     wintypes.LPARAM
 )
 
+HWND_TOPMOST = wintypes.HWND(-1)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+SW_RESTORE = 9
+GWL_STYLE = -16
+WS_MINIMIZEBOX = 0x00020000
+WS_MAXIMIZEBOX = 0x00010000
+
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.CallNextHookEx.restype = LRESULT
 user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
 user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+else:
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
 
 # ---------------------------------------------------------------------------
 # Attack Detection Heuristics
@@ -682,73 +719,332 @@ def run_suppression_loop():
         except Exception:
             pass
 
+def _center_window_geometry(req_w: int, req_h: int, screen_w: int, screen_h: int):
+    """Computes dead-center modal coordinates `(x, y, w, h)` clamped cleanly to screen bounds."""
+    sw = max(1, int(screen_w))
+    sh = max(1, int(screen_h))
+    w = min(max(1, int(req_w)), sw)
+    h = min(max(1, int(req_h)), sh)
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h) // 2)
+    return x, y, w, h
+
+
+def _build_device_dialog_spec(
+    desc: DeviceDescriptor,
+    status: str,
+    pnp_disabled: bool,
+    clone_risk: bool,
+    siblings: list,
+    is_admin_flag: bool,
+    auto_pnp_disable: bool,
+) -> dict:
+    """Builds native Windows-style copy, severity palette, warnings, and detail rows."""
+    sibling_kinds = sorted({s.device_kind for s in siblings})
+    kind_label_map = {
+        "KEYBOARD": "Keyboard",
+        "MOUSE": "Mouse",
+        "USB_NET": "Network Adapter",
+    }
+    kind_label = kind_label_map.get(desc.device_kind, desc.device_kind.title())
+    is_composite_kbd = ("MOUSE" in sibling_kinds and "KEYBOARD" in sibling_kinds)
+    is_critical = (desc.device_kind in ("KEYBOARD", "USB_NET") or clone_risk or is_composite_kbd)
+
+    if is_critical:
+        accent_bar = "#C42B1C"
+        header_bg = "#FDE7E9"
+        header_border = "#E8B7BC"
+        shield_fill = "#C42B1C"
+        shield_outline = "#9E1F14"
+        heading_fg = "#8E1910"
+    else:
+        accent_bar = "#FFB900"
+        header_bg = "#FFF4CE"
+        header_border = "#E6D39A"
+        shield_fill = "#FFB900"
+        shield_outline = "#B07C00"
+        heading_fg = "#1B1B1B"
+
+    if pnp_disabled:
+        quarantine_text = "Hardware HID driver disabled via pnputil (Admin)."
+    elif desc.device_kind == "KEYBOARD":
+        quarantine_text = "Software keyboard input lockdown is active. Use your touchpad or mouse to respond."
+    elif desc.device_kind == "MOUSE":
+        if not is_admin_flag and auto_pnp_disable:
+            quarantine_text = "Built-in touchpad and keyboard remain active. Clicking Block requests UAC to disable this mouse driver."
+        elif not auto_pnp_disable:
+            quarantine_text = "Alert and logging only (--no-pnp); PnP driver blocking is disabled."
+        else:
+            quarantine_text = "Built-in touchpad and keyboard remain active. Clicking Block disables this mouse driver immediately."
+    else:
+        quarantine_text = "Device held pending your approval."
+
+    warnings = []
+    if is_composite_kbd:
+        warnings.append("Composite dongle exposes a HID KEYBOARD interface alongside mouse input.")
+    if clone_risk:
+        warnings.append("VID:PID matches another enrolled USB device (possible clone or port swap).")
+    if desc.device_kind == "USB_NET":
+        warnings.append("Unexpected USB Network Adapter detected (possible Bash Bunny / LAN Turtle).")
+
+    details = [
+        ("Device", desc.friendly_name),
+        ("Type / Bus", f"{desc.device_kind} via {desc.transport}"),
+        ("VID:PID", desc.vid_pid or "N/A"),
+        ("Status", status),
+    ]
+    if len(siblings) > 1:
+        details.append(("Interfaces", f"{len(siblings)} ({', '.join(sibling_kinds)} — single decision applies to all)"))
+    details.append(("Instance ID", desc.instance_id))
+
+    return {
+        "title": "SpectreKernel Security",
+        "heading": f"Untrusted {desc.transport} {kind_label} detected",
+        "subtitle": "Do you want to allow this external device to connect to this PC?",
+        "quarantine_text": quarantine_text,
+        "warnings": warnings,
+        "details": details,
+        "accent_bar": accent_bar,
+        "header_bg": header_bg,
+        "header_border": header_border,
+        "shield_fill": shield_fill,
+        "shield_outline": shield_outline,
+        "heading_fg": heading_fg,
+    }
+
+
+def _get_toplevel_hwnd(root) -> int:
+    try:
+        inner = int(root.winfo_id())
+        parent = int(user32.GetParent(inner) or 0)
+        return parent if parent else inner
+    except Exception:
+        return 0
+
+
+def _strip_min_max_buttons(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+            new_style = style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+            user32.SetWindowLongPtrW(hwnd, GWL_STYLE, new_style)
+        else:
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            new_style = style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+    except Exception:
+        pass
+
+
+def _bring_dialog_topmost_center(root, x: int, y: int, w: int, h: int, steal_focus: bool = True) -> int:
+    """Uses Win32 SetWindowPos + AttachThreadInput so the dialog overrides all apps in dead center."""
+    hwnd = _get_toplevel_hwnd(root)
+    if not hwnd:
+        return 0
+    try:
+        if steal_focus:
+            _strip_min_max_buttons(hwnd)
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW | SWP_FRAMECHANGED)
+            fg_hwnd = user32.GetForegroundWindow()
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_pid = wintypes.DWORD(0)
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid)) if fg_hwnd else 0
+            attached = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+        else:
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    except Exception:
+        pass
+    return hwnd
+
+
+def _draw_windows_shield_icon(canvas, fill_hex: str, outline_hex: str) -> None:
+    """Draws a crisp native-style Windows security shield with exclamation mark."""
+    canvas.create_polygon(
+        20, 3,
+        35, 9,
+        33, 25,
+        20, 37,
+        7, 25,
+        5, 9,
+        fill=fill_hex,
+        outline=outline_hex,
+        width=2,
+        smooth=False,
+    )
+    canvas.create_polygon(
+        20, 6,
+        31, 11,
+        20, 11,
+        fill="#FFFFFF",
+        outline="",
+        stipple="gray25",
+    )
+    canvas.create_rectangle(18, 12, 22, 24, fill="#FFFFFF", outline="")
+    canvas.create_rectangle(18, 27, 22, 31, fill="#FFFFFF", outline="")
+
+
+def _bind_win_button_hover(btn, base_bg: str, base_bd: str, hover_bg: str, hover_bd: str) -> None:
+    def _on_enter(_e):
+        if str(btn.cget("state")) != "disabled":
+            btn.config(bg=hover_bg, highlightbackground=hover_bd)
+
+    def _on_leave(_e):
+        if str(btn.cget("state")) != "disabled":
+            btn.config(bg=base_bg, highlightbackground=base_bd)
+
+    btn.bind("<Enter>", _on_enter)
+    btn.bind("<Leave>", _on_leave)
+
+
 def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disabled: bool):
     """
-    Displays a mouse/touchpad-clickable approval window for an untrusted external device.
-    Never requires keyboard input so users can approve/block even while keyboard lock is active.
+    Displays a native Windows-style centered topmost approval dialog for an untrusted
+    external device. Requires mouse/touchpad clicks only so users can approve/block
+    safely even while keyboard lockdown is active.
     """
     if tk is None or trust_monitor is None:
         return
 
     clone_risk = trust_store.has_vid_pid_clone_risk(desc) if trust_store else False
     siblings = trust_monitor.get_composite_siblings(desc)
-    sibling_kinds = sorted({s.device_kind for s in siblings})
     sibling_ids = {s.instance_id for s in siblings} | {desc.instance_id}
+    spec = _build_device_dialog_spec(
+        desc=desc,
+        status=status,
+        pnp_disabled=pnp_disabled,
+        clone_risk=clone_risk,
+        siblings=siblings,
+        is_admin_flag=is_admin(),
+        auto_pnp_disable=trust_monitor.auto_pnp_disable,
+    )
+
     root = tk.Tk()
-    root.title("SpectreKernel - Untrusted Hardware Quarantined")
+    root.withdraw()
+    root.title(spec["title"])
     root.attributes("-topmost", True)
-    root.configure(bg="#0f172a")
+    root.configure(bg="#FFFFFF")
     root.resizable(False, False)
 
-    lines = [
-        f"Device: {desc.friendly_name}",
-        f"Kind / Bus: {desc.device_kind} via {desc.transport}",
-        f"VID:PID: {desc.vid_pid or 'N/A'} | Status: {status}",
-        f"Instance ID: {desc.instance_id}",
-    ]
-    if len(siblings) > 1:
-        lines.append(f"Composite Interfaces ({len(siblings)}): {', '.join(sibling_kinds)} (single decision applies to all)")
-        if "MOUSE" in sibling_kinds and "KEYBOARD" in sibling_kinds:
-            lines.append("WARNING: Composite dongle exposes a HID KEYBOARD interface alongside mouse input!")
-    if pnp_disabled:
-        lines.append("Quarantine Mode: Hardware HID driver disabled via pnputil (Admin).")
-    elif desc.device_kind == "KEYBOARD":
-        lines.append("Quarantine Mode: Software keyboard input lockdown active (use mouse/touchpad).")
-    elif desc.device_kind == "MOUSE":
-        if not is_admin() and trust_monitor.auto_pnp_disable:
-            lines.append("Mouse Monitor Mode: Built-in touchpad & keyboard stay active. Clicking Block asks UAC to disable this mouse driver.")
-        elif not trust_monitor.auto_pnp_disable:
-            lines.append("Mouse Monitor Mode (--no-pnp): Alert/logging only; PnP driver block is disabled.")
-        else:
-            lines.append("Mouse Monitor Mode (Admin): Clicking Block disables this mouse driver immediately.")
-    if clone_risk:
-        lines.append("WARNING: VID:PID matches another enrolled USB device (possible clone or port swap)!")
-    if desc.device_kind == "USB_NET":
-        lines.append("WARNING: Unexpected USB Network Adapter (possible Bash Bunny / LAN Turtle)!")
+    # Top accent stripe (authentic Windows Security / UAC style)
+    tk.Frame(root, bg=spec["accent_bar"], height=4).pack(fill="x")
 
-    tk.Label(
-        root,
-        text="UNTRUSTED EXTERNAL HARDWARE DETECTED",
-        font=("Segoe UI", 11, "bold"),
-        fg="#f87171",
-        bg="#0f172a",
-        padx=16,
-        pady=10,
-    ).pack(anchor="w")
+    # Header band with shield icon + primary instruction
+    header = tk.Frame(root, bg=spec["header_bg"], padx=18, pady=14)
+    header.pack(fill="x")
 
+    icon_canvas = tk.Canvas(header, width=40, height=40, bg=spec["header_bg"], highlightthickness=0, bd=0)
+    icon_canvas.pack(side="left", padx=(0, 14), anchor="n")
+    _draw_windows_shield_icon(icon_canvas, spec["shield_fill"], spec["shield_outline"])
+
+    head_text = tk.Frame(header, bg=spec["header_bg"])
+    head_text.pack(side="left", fill="x", expand=True)
     tk.Label(
-        root,
-        text="\n".join(lines),
+        head_text,
+        text=spec["heading"],
+        font=("Segoe UI", 12, "bold"),
+        fg=spec["heading_fg"],
+        bg=spec["header_bg"],
+        anchor="w",
         justify="left",
-        font=("Consolas", 9),
-        fg="#e2e8f0",
-        bg="#1e293b",
-        padx=14,
-        pady=10,
-        wraplength=540,
-    ).pack(fill="x", padx=16, pady=4)
+        wraplength=410,
+    ).pack(fill="x", anchor="w")
+    tk.Label(
+        head_text,
+        text=spec["subtitle"],
+        font=("Segoe UI", 9),
+        fg="#2D2D2D",
+        bg=spec["header_bg"],
+        anchor="w",
+        justify="left",
+        wraplength=410,
+    ).pack(fill="x", anchor="w", pady=(3, 0))
 
-    btn_frame = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
+    tk.Frame(root, bg=spec["header_border"], height=1).pack(fill="x")
+
+    # Main white content area
+    body = tk.Frame(root, bg="#FFFFFF", padx=20, pady=14)
+    body.pack(fill="both", expand=True)
+
+    tk.Label(
+        body,
+        text=spec["quarantine_text"],
+        font=("Segoe UI", 9),
+        fg="#1F1F1F",
+        bg="#FFFFFF",
+        anchor="w",
+        justify="left",
+        wraplength=465,
+    ).pack(fill="x", anchor="w", pady=(0, 10))
+
+    if spec["warnings"]:
+        warn_outer = tk.Frame(body, bg="#FDF3F4", highlightbackground="#E8B7BC", highlightthickness=1)
+        warn_outer.pack(fill="x", pady=(0, 10))
+        tk.Frame(warn_outer, bg="#C42B1C", width=4).pack(side="left", fill="y")
+        warn_inner = tk.Frame(warn_outer, bg="#FDF3F4", padx=10, pady=7)
+        warn_inner.pack(side="left", fill="both", expand=True)
+        for idx, msg in enumerate(spec["warnings"]):
+            tk.Label(
+                warn_inner,
+                text=msg,
+                font=("Segoe UI", 9, "bold"),
+                fg="#8E1910",
+                bg="#FDF3F4",
+                anchor="w",
+                justify="left",
+                wraplength=435,
+            ).pack(fill="x", anchor="w", pady=(0 if idx == 0 else 2, 0))
+
+    # Crisp native Windows-style details box
+    details_box = tk.Frame(body, bg="#F9F9F9", highlightbackground="#E1E1E1", highlightthickness=1, padx=12, pady=9)
+    details_box.pack(fill="x")
+    details_box.columnconfigure(1, weight=1)
+    for row_idx, (label_txt, val_txt) in enumerate(spec["details"]):
+        tk.Label(
+            details_box,
+            text=f"{label_txt}:",
+            font=("Segoe UI", 9, "bold"),
+            fg="#605E5C",
+            bg="#F9F9F9",
+            anchor="nw",
+            width=12,
+        ).grid(row=row_idx, column=0, sticky="nw", pady=1, padx=(0, 8))
+        tk.Label(
+            details_box,
+            text=val_txt,
+            font=("Segoe UI", 9),
+            fg="#1F1F1F",
+            bg="#F9F9F9",
+            anchor="nw",
+            justify="left",
+            wraplength=345,
+        ).grid(row=row_idx, column=1, sticky="nw", pady=1)
+
+    status_lbl = tk.Label(
+        body,
+        text="",
+        font=("Segoe UI", 9, "bold"),
+        fg="#005FB8",
+        bg="#FFFFFF",
+        anchor="w",
+        justify="left",
+        wraplength=465,
+    )
+    status_lbl.pack(fill="x", anchor="w", pady=(8, 0))
+
+    # Native Windows footer bar
+    tk.Frame(root, bg="#DFDFDF", height=1).pack(fill="x")
+    btn_frame = tk.Frame(root, bg="#F0F0F0", padx=18, pady=12)
     btn_frame.pack(fill="x")
 
     buttons = []
@@ -764,8 +1060,8 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
         _set_buttons_state("disabled")
         if not allow and persist:
             status_lbl.config(
-                text="Applying PnP quarantine (click YES on UAC prompt if shown)...",
-                fg="#fbbf24",
+                text="Applying PnP quarantine (click Yes on the UAC prompt if shown)...",
+                fg="#005FB8",
             )
 
             def _block_worker():
@@ -790,8 +1086,8 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
                     else:
                         _set_buttons_state("normal")
                         status_lbl.config(
-                            text=f"Driver NOT blocked ({msg}). Click 'Block / Quarantine' and approve UAC, or [X] to dismiss.",
-                            fg="#f87171",
+                            text=f"Driver not blocked ({msg}). Click 'Block / Quarantine' and approve UAC, or [X] to dismiss.",
+                            fg="#C42B1C",
                         )
 
                 try:
@@ -803,7 +1099,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
             return
 
         if allow:
-            status_lbl.config(text="Applying trust decision...", fg="#38bdf8")
+            status_lbl.config(text="Applying trust decision...", fg="#005FB8")
 
         def _allow_worker():
             ok, msg = trust_monitor.apply_user_decision(
@@ -818,7 +1114,7 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
                     _set_buttons_state("normal")
                     status_lbl.config(
                         text=f"Saved trust, but PnP re-enable failed ({msg}).",
-                        fg="#f87171",
+                        fg="#C42B1C",
                     )
                 else:
                     root.destroy()
@@ -830,69 +1126,110 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
 
         threading.Thread(target=_allow_worker, daemon=True, name="spectre-allow-decision").start()
 
+    # Safe default button on the left (Windows Security accent red); secondary neutral Windows buttons on the right
     b_block = tk.Button(
         btn_frame,
         text="Block / Quarantine",
         command=lambda: _choose(False, True),
-        bg="#dc2626",
-        fg="white",
+        bg="#C42B1C",
+        activebackground="#A82317",
+        fg="#FFFFFF",
+        activeforeground="#FFFFFF",
         font=("Segoe UI", 9, "bold"),
-        padx=10,
-        pady=6,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#9E1F14",
+        padx=14,
+        pady=5,
+        cursor="hand2",
     )
-    b_block.pack(side="left", padx=4)
+    b_block.pack(side="left")
+    _bind_win_button_hover(b_block, "#C42B1C", "#9E1F14", "#A82317", "#7D1810")
     buttons.append(b_block)
-
-    b_sess = tk.Button(
-        btn_frame,
-        text="Allow Until Unplug",
-        command=lambda: _choose(True, False),
-        bg="#d97706",
-        fg="white",
-        font=("Segoe UI", 9, "bold"),
-        padx=10,
-        pady=6,
-    )
-    b_sess.pack(side="left", padx=4)
-    buttons.append(b_sess)
 
     b_trust = tk.Button(
         btn_frame,
         text="Trust Permanently",
         command=lambda: _choose(True, True),
-        bg="#059669",
-        fg="white",
-        font=("Segoe UI", 9, "bold"),
-        padx=10,
-        pady=6,
+        bg="#FFFFFF",
+        activebackground="#CCE4F7",
+        fg="#1F1F1F",
+        activeforeground="#1F1F1F",
+        font=("Segoe UI", 9),
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#8A8A8A",
+        padx=12,
+        pady=5,
+        cursor="hand2",
     )
-    b_trust.pack(side="right", padx=4)
+    b_trust.pack(side="right")
+    _bind_win_button_hover(b_trust, "#FFFFFF", "#8A8A8A", "#E5F1FB", "#0078D7")
     buttons.append(b_trust)
+
+    b_sess = tk.Button(
+        btn_frame,
+        text="Allow Until Unplug",
+        command=lambda: _choose(True, False),
+        bg="#FFFFFF",
+        activebackground="#CCE4F7",
+        fg="#1F1F1F",
+        activeforeground="#1F1F1F",
+        font=("Segoe UI", 9),
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#8A8A8A",
+        padx=12,
+        pady=5,
+        cursor="hand2",
+    )
+    b_sess.pack(side="right", padx=(0, 8))
+    _bind_win_button_hover(b_sess, "#FFFFFF", "#8A8A8A", "#E5F1FB", "#0078D7")
+    buttons.append(b_sess)
 
     def _on_window_close():
         if pnp_disabled or desc.device_kind != "KEYBOARD":
             _choose(False, False)
         else:
-            # In software lockdown, closing without deciding would strand the user without keyboard input
             status_lbl.config(
-                text="Action required: Unplug the device or click Allow / Trust / Block above.",
-                fg="#fbbf24",
+                text="Action required: Unplug the device or click Block / Allow / Trust above.",
+                fg="#C42B1C",
             )
 
-    status_lbl = tk.Label(
-        root,
-        text="",
-        font=("Segoe UI", 8, "bold"),
-        fg="#fbbf24",
-        bg="#0f172a",
-        padx=16,
-        pady=6,
-        wraplength=540,
-        justify="left",
-    )
-    status_lbl.pack(anchor="w")
-
     root.protocol("WM_DELETE_WINDOW", _on_window_close)
+
+    # Size and center cleanly in the exact middle of the primary screen, overriding all apps
+    root.update_idletasks()
+    x, y, w, h = _center_window_geometry(
+        max(510, root.winfo_reqwidth()),
+        root.winfo_reqheight(),
+        root.winfo_screenwidth(),
+        root.winfo_screenheight(),
+    )
+    root.geometry(f"{w}x{h}+{x}+{y}")
+    root.deiconify()
+    root.lift()
+    root.focus_force()
+    root.update_idletasks()
+    _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=True)
+
+    reassert_job = {"id": None}
+
+    def _keep_on_top():
+        try:
+            if not root.winfo_exists():
+                return
+            root.attributes("-topmost", True)
+            _bring_dialog_topmost_center(root, x, y, w, h, steal_focus=False)
+            reassert_job["id"] = root.after(700, _keep_on_top)
+        except Exception:
+            reassert_job["id"] = None
+
+    reassert_job["id"] = root.after(700, _keep_on_top)
+
     with _prompt_lock:
         _active_prompt["root"] = root
         _active_prompt["instance_id"] = desc.instance_id
@@ -900,6 +1237,11 @@ def _show_mouse_approval_dialog(desc: DeviceDescriptor, status: str, pnp_disable
     try:
         root.mainloop()
     finally:
+        if reassert_job["id"] is not None:
+            try:
+                root.after_cancel(reassert_job["id"])
+            except Exception:
+                pass
         with _prompt_lock:
             if _active_prompt["root"] is root:
                 _active_prompt["root"] = None
