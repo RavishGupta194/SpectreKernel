@@ -54,6 +54,7 @@ from command_guard import (
     sanitize_command_for_log,
 )
 from runtime_telemetry import CorrelationAlert, RuntimeTelemetryMonitor
+from runtime_behavior import BehaviorAlert, RuntimeBehaviorMonitor
 from device_trust import (
     DeviceDescriptor,
     HardwareTrustMonitor,
@@ -1382,6 +1383,48 @@ def _on_runtime_correlation_alert(alert: CorrelationAlert):
     )
 
 
+def _on_runtime_behavior_alert(alert: BehaviorAlert):
+    """Observation-only Phase 3B WARN logger for FS/Registry/Network runtime correlations."""
+    timestamp = time.strftime("%H:%M:%S")
+    sigs = "+".join(alert.correlated_signals) or alert.rule_id
+    print(
+        f"\n[!] ⚠️ [{timestamp}] [OBSERVATION_ONLY WARN] {alert.rule_id}: "
+        f"{alert.summary} (pid={alert.pid}, image={alert.image or 'N/A'}, target={alert.target}, "
+        f"signals={sigs}, source={alert.source})",
+        flush=True,
+    )
+    enqueue_security_audit_event(
+        source="RuntimeBehaviorMonitor",
+        decision="WARN",
+        rule_hits=[alert.rule_id],
+        heuristic_risk=alert.severity_score,
+        analysis_coverage=alert.source,
+        target_window=alert.image,
+        target_file=alert.target,
+        raw_command="",
+        reasons=[alert.summary],
+        pid=alert.pid,
+        extra={"behavior_alert": alert.to_dict()},
+        include_command=False,
+    )
+    send_alert_to_dashboard(
+        attack_desc=f"Observation-only WARN: {alert.summary}",
+        speed_wpm=0,
+        name=alert.event_type,
+        rule_id=alert.rule_id,
+        target=alert.target or (alert.image or "runtime_behavior"),
+        action="WARN (OBSERVATION_ONLY)",
+        pid=alert.pid,
+        decision="WARN",
+        heuristic_risk=alert.severity_score,
+        analysis_coverage=alert.source,
+        enforcement_status="OBSERVED_ONLY",
+        dedup_key=f"beh_{alert.rule_id}:{alert.target or alert.image}",
+        pre_execution_prevented=False,
+        prevention_stage="OBSERVATION_ONLY",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
@@ -1442,9 +1485,14 @@ def main():
         on_threat_warn=_on_rogue_process_warn,
         poll_interval_sec=0.10,
     )
+    behavior_monitor = RuntimeBehaviorMonitor(
+        on_alert=_on_runtime_behavior_alert,
+    )
     runtime_telemetry = RuntimeTelemetryMonitor(
         on_alert=_on_runtime_correlation_alert,
         allow_etw=True,
+        on_process_spawn=behavior_monitor.on_process_spawn,
+        on_device_arrival_event=behavior_monitor.on_device_arrival,
     )
     trust_store = TrustedDeviceStore(args.store or get_default_trust_file())
     trust_monitor = HardwareTrustMonitor(
@@ -1482,7 +1530,13 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
 
     process_guard.start()
     runtime_source = runtime_telemetry.start()
+    behavior_sources = behavior_monitor.start()
     print(f"[*] Phase 3A Runtime Telemetry active source: {runtime_source} ({runtime_telemetry.etw_reason})", flush=True)
+    print(
+        f"[*] Phase 3B Runtime Behavior active sources (observation-only): "
+        f"fs={behavior_sources['fs']}, reg={behavior_sources['registry']}, net={behavior_sources['network']}",
+        flush=True,
+    )
     trust_monitor.start()
     findings = trust_monitor.scan_initial_devices()
     for desc, status in findings:
@@ -1518,6 +1572,7 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
     finally:
         process_guard.stop()
         runtime_telemetry.stop()
+        behavior_monitor.stop()
         trust_monitor.stop()
         if hook:
             user32.UnhookWindowsHookEx(hook)

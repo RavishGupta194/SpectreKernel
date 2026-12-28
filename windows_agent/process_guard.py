@@ -101,10 +101,18 @@ _SPECTRE_OWN_FILES: Tuple[str, ...] = (
     "test_payload.py",
     "harden_windows.ps1",
     "process_guard.py",
+    "runtime_telemetry.py",
+    "runtime_behavior.py",
     "corpus_trainer.py",
     "test_step3_guards.py",
     "test_payload_corpus.py",
     "test_device_trust.py",
+    "test_phase1_reliability.py",
+    "test_phase2_static_ast.py",
+    "test_phase3_correlation.py",
+    "test_phase3_corpus_daemon.py",
+    "test_phase3_extreme.py",
+    "test_phase3b_behavior.py",
     "run_verification_suite.py",
 )
 

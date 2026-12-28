@@ -25,7 +25,7 @@ import os
 import sys
 import threading
 import time
-from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 try:
     import psutil  # type: ignore
@@ -212,19 +212,19 @@ class CorrelationAlert:
 # ---------------------------------------------------------------------------
 
 
-class BoundedProcessRingBuffer:
+class BoundedRingBuffer:
     """Thread-safe bounded ring buffer counting dropped/evicted events."""
 
     def __init__(self, capacity: int = DEFAULT_RING_CAPACITY):
         if capacity <= 0:
             raise ValueError("capacity must be > 0")
         self.capacity = int(capacity)
-        self._buf: Deque[ProcessSpawnEvent] = collections.deque()
+        self._buf: Deque[object] = collections.deque()
         self._lock = threading.Lock()
         self.dropped: int = 0
         self.total_pushed: int = 0
 
-    def push(self, event: ProcessSpawnEvent) -> bool:
+    def push(self, event: object) -> bool:
         """Append event; if buffer is full, evict oldest unread item and count drop."""
         dropped_oldest = False
         with self._lock:
@@ -236,9 +236,9 @@ class BoundedProcessRingBuffer:
             self._buf.append(event)
         return not dropped_oldest
 
-    def drain(self, max_items: Optional[int] = None) -> List[ProcessSpawnEvent]:
+    def drain(self, max_items: Optional[int] = None) -> List[Any]:
         """Pop queued events in FIFO order."""
-        items: List[ProcessSpawnEvent] = []
+        items: List[Any] = []
         with self._lock:
             if max_items is None or max_items >= len(self._buf):
                 items.extend(self._buf)
@@ -258,6 +258,10 @@ class BoundedProcessRingBuffer:
                 "dropped": self.dropped,
                 "total_pushed": self.total_pushed,
             }
+
+
+class BoundedProcessRingBuffer(BoundedRingBuffer):
+    """Backward-compatible Phase 3A ring buffer alias for process spawn events."""
 
 
 # ---------------------------------------------------------------------------
@@ -931,6 +935,8 @@ class RuntimeTelemetryMonitor:
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
         allow_etw: bool = True,
         etw_factory: Optional[Callable[[Callable[[int, int, float, str], None]], object]] = None,
+        on_process_spawn: Optional[Callable[[ProcessSpawnEvent], None]] = None,
+        on_device_arrival_event: Optional[Callable[[DeviceArrivalEvent], None]] = None,
     ):
         self.correlator = correlator or HidProcessCorrelator(
             window_sec=correlation_window_sec,
@@ -944,6 +950,8 @@ class RuntimeTelemetryMonitor:
         self.poll_interval_sec = min(MAX_POLL_INTERVAL_SEC, max(MIN_POLL_INTERVAL_SEC, float(poll_interval_sec)))
         self.allow_etw = bool(allow_etw)
         self._etw_factory = etw_factory
+        self.on_process_spawn = on_process_spawn
+        self.on_device_arrival_event = on_device_arrival_event
 
         self._self_pid = os.getpid()
         self._ignored_pids: Set[int] = {self._self_pid, 0, 4}
@@ -1111,6 +1119,11 @@ class RuntimeTelemetryMonitor:
                 source=source,
             )
             self.correlator.record_device_arrival(arr)
+            if self.on_device_arrival_event is not None:
+                try:
+                    self.on_device_arrival_event(arr)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1127,6 +1140,11 @@ class RuntimeTelemetryMonitor:
         batch = self.ring.drain()
         for ev in batch:
             self.correlator.record_process_spawn(ev)
+            if self.on_process_spawn is not None:
+                try:
+                    self.on_process_spawn(ev)
+                except Exception:
+                    pass
         return len(batch)
 
     def flush(self) -> int:
