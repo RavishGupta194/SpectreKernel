@@ -55,6 +55,12 @@ try:
         hash_cmdline_metadata,
         normalize_image_name,
     )
+    from .ransomware_detector import (
+        EntropyProfile,
+        RansomwareAssessment,
+        RansomwareDetector,
+        measure_file_entropy_profile,
+    )
 except ImportError:
     from runtime_telemetry import (
         BoundedRingBuffer,
@@ -64,6 +70,12 @@ except ImportError:
         TARGET_SHELL_IMAGES,
         hash_cmdline_metadata,
         normalize_image_name,
+    )
+    from ransomware_detector import (
+        EntropyProfile,
+        RansomwareAssessment,
+        RansomwareDetector,
+        measure_file_entropy_profile,
     )
 
 
@@ -347,6 +359,7 @@ class FileSystemEvent:
     path_sha256: str = ""
     detected_ts: Optional[float] = None
     pid_hint: int = 0
+    entropy_profile: Optional[EntropyProfile] = None
 
     @classmethod
     def from_paths(
@@ -358,6 +371,7 @@ class FileSystemEvent:
         source: str = FS_SOURCE_WIN32,
         detected_ts: Optional[float] = None,
         pid_hint: int = 0,
+        entropy_profile: Optional[EntropyProfile] = None,
     ) -> "FileSystemEvent":
         norm_p = _norm_path(path)
         norm_old = _norm_path(old_path) if old_path else ""
@@ -378,6 +392,7 @@ class FileSystemEvent:
             path_sha256=p_sha,
             detected_ts=float(detected_ts if detected_ts is not None else time.time()),
             pid_hint=int(pid_hint or 0),
+            entropy_profile=entropy_profile,
         )
 
 
@@ -510,10 +525,12 @@ class WindowsFileSystemWatcher:
         paths: Optional[Sequence[str]] = None,
         on_event: Optional[Callable[[FileSystemEvent], None]] = None,
         buf_size: int = 65536,
+        sample_entropy: bool = True,
     ):
         self.paths: List[str] = [os.path.abspath(p) for p in (paths if paths is not None else default_monitored_fs_paths())]
         self.on_event = on_event
         self.buf_size = max(4096, int(buf_size))
+        self.sample_entropy = bool(sample_entropy)
         self.active_source: str = FS_SOURCE_UNAVAILABLE
         self.watched_paths: List[str] = []
         self.skipped_paths: List[Tuple[str, str]] = []
@@ -584,6 +601,9 @@ class WindowsFileSystemWatcher:
                     with self._lock:
                         self.events_ignored_self += 1
                     continue
+                ent_prof = None
+                if self.sample_entropy and action in ("CREATED", "MODIFIED", "RENAMED"):
+                    ent_prof = measure_file_entropy_profile(fpath)
                 ev = FileSystemEvent.from_paths(
                     action=action,
                     path=fpath,
@@ -591,6 +611,7 @@ class WindowsFileSystemWatcher:
                     ts=now_ts,
                     source=FS_SOURCE_WIN32,
                     detected_ts=now_ts,
+                    entropy_profile=ent_prof,
                 )
                 with self._lock:
                     self.events_captured += 1
@@ -1656,11 +1677,24 @@ class RuntimeBehaviorMonitor:
         enable_fs: bool = True,
         enable_registry: bool = True,
         enable_network: bool = True,
+        enable_ransomware_detector: bool = True,
+        ransomware_detector: Optional[RansomwareDetector] = None,
+        on_ransomware_alert: Optional[Callable[[RansomwareAssessment], None]] = None,
+        sample_fs_entropy: bool = True,
         net_snapshot_provider: Optional[Callable[[], List[Tuple[int, str, str, int, int, str]]]] = None,
     ):
         self.correlator = correlator or RuntimeBehaviorCorrelator(on_alert=on_alert)
         if correlator is not None and on_alert is not None and self.correlator.on_alert is None:
             self.correlator.on_alert = on_alert
+
+        if enable_ransomware_detector:
+            self.ransomware_detector: Optional[RansomwareDetector] = (
+                ransomware_detector or RansomwareDetector(on_alert=on_ransomware_alert)
+            )
+            if ransomware_detector is not None and on_ransomware_alert is not None and self.ransomware_detector.on_alert is None:
+                self.ransomware_detector.on_alert = on_ransomware_alert
+        else:
+            self.ransomware_detector = None
 
         self.ring = BoundedRingBuffer(capacity=ring_capacity)
         self._wake_event = threading.Event()
@@ -1671,7 +1705,11 @@ class RuntimeBehaviorMonitor:
         self._lat_lock = threading.Lock()
 
         self.fs_watcher = (
-            WindowsFileSystemWatcher(paths=fs_paths, on_event=self._enqueue_event)
+            WindowsFileSystemWatcher(
+                paths=fs_paths,
+                on_event=self._enqueue_event,
+                sample_entropy=(sample_fs_entropy and enable_ransomware_detector),
+            )
             if enable_fs
             else None
         )
@@ -1698,10 +1736,14 @@ class RuntimeBehaviorMonitor:
     def on_device_arrival(self, arrival: DeviceArrivalEvent) -> None:
         """Feed Phase 3A device arrival metadata cleanly without polling."""
         self.correlator.record_device_arrival(arrival)
+        if self.ransomware_detector is not None:
+            self.ransomware_detector.record_device_arrival(arrival)
 
     def on_process_spawn(self, spawn: ProcessSpawnEvent) -> None:
         """Feed Phase 3A ETW/polling process spawn metadata cleanly."""
         self.correlator.record_process_spawn(spawn)
+        if self.ransomware_detector is not None:
+            self.ransomware_detector.record_process_spawn(spawn)
 
     def _process_batch_locked(self, batch: List[Any]) -> int:
         now_ts = time.time()
@@ -1713,6 +1755,18 @@ class RuntimeBehaviorMonitor:
                     self.latencies_ms.append(lat)
             if isinstance(ev, FileSystemEvent):
                 self.correlator.record_fs_event(ev)
+                if self.ransomware_detector is not None:
+                    self.ransomware_detector.evaluate_event(
+                        ts=ev.ts,
+                        path=ev.path,
+                        action=ev.action,
+                        zone=ev.zone,
+                        ext_before=ev.ext_before,
+                        ext_after=ev.ext_after,
+                        prev_path=ev.old_path,
+                        entropy_profile=ev.entropy_profile,
+                        owner_pid=ev.pid_hint,
+                    )
             elif isinstance(ev, RegistryModificationEvent):
                 self.correlator.record_registry_event(ev)
             elif isinstance(ev, NetworkConnectionEvent):
@@ -1781,6 +1835,7 @@ class RuntimeBehaviorMonitor:
             lats = sorted(self.latencies_ms)
         p50 = lats[len(lats) // 2] if lats else None
         p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))] if lats else None
+        rw_stats = self.ransomware_detector.get_stats() if self.ransomware_detector is not None else {}
         return {
             "fs_source": self.fs_watcher.active_source if self.fs_watcher else "DISABLED",
             "fs_watched_paths": len(self.fs_watcher.watched_paths) if self.fs_watcher else 0,
@@ -1796,5 +1851,7 @@ class RuntimeBehaviorMonitor:
             "latency_sample_count": len(lats),
             "latency_p50_ms": p50,
             "latency_p95_ms": p95,
+            "ransomware_detector_active": self.ransomware_detector is not None,
+            **{f"rw_{k}": v for k, v in rw_stats.items()},
             **corr_stats,
         }

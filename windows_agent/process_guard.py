@@ -115,6 +115,8 @@ _SPECTRE_OWN_FILES: Tuple[str, ...] = (
     "test_phase3b_behavior.py",
     "test_phase3_sast_dast_load.py",
     "test_fp_regressions.py",
+    "ransomware_detector.py",
+    "test_phase4_ransomware.py",
     "run_verification_suite.py",
 )
 

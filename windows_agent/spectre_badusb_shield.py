@@ -55,6 +55,7 @@ from command_guard import (
 )
 from runtime_telemetry import CorrelationAlert, RuntimeTelemetryMonitor
 from runtime_behavior import BehaviorAlert, RuntimeBehaviorMonitor
+from ransomware_detector import RansomwareAssessment
 from device_trust import (
     DeviceDescriptor,
     HardwareTrustMonitor,
@@ -1773,6 +1774,47 @@ def _on_runtime_behavior_alert(alert: BehaviorAlert):
     )
 
 
+def _on_ransomware_alert(alert: RansomwareAssessment):
+    """Observation-only Phase 4 multi-signal ransomware indicator logger."""
+    timestamp = time.strftime("%H:%M:%S")
+    sigs = "+".join(alert.active_signals) or alert.tier
+    print(
+        f"\n[!] ⚠️ [{timestamp}] [OBSERVATION_ONLY WARN] {alert.tier}: "
+        f"{alert.summary} (zone={alert.zone}, pid={alert.pid}, attr={alert.pid_attribution}, signals={sigs})",
+        flush=True,
+    )
+    enqueue_security_audit_event(
+        source="RansomwareBehaviorDetector",
+        decision="WARN",
+        rule_hits=[alert.rule_id],
+        heuristic_risk=alert.heuristic_score,
+        analysis_coverage=f"MULTI_SIGNAL:{alert.pid_attribution}",
+        target_window=alert.image,
+        target_file=alert.zone,
+        raw_command="",
+        reasons=[alert.summary],
+        pid=alert.pid,
+        extra={"ransomware_alert": alert.to_dict()},
+        include_command=False,
+    )
+    send_alert_to_dashboard(
+        attack_desc=f"Observation-only WARN: {alert.summary}",
+        speed_wpm=0,
+        name=alert.event_type,
+        rule_id=alert.rule_id,
+        target=alert.zone or "user_files",
+        action="WARN (OBSERVATION_ONLY)",
+        pid=alert.pid,
+        decision="WARN",
+        heuristic_risk=alert.heuristic_score,
+        analysis_coverage=f"MULTI_SIGNAL:{alert.pid_attribution}",
+        enforcement_status="OBSERVED_ONLY",
+        dedup_key=f"rw_{alert.tier}:{alert.zone}:{alert.image}",
+        pre_execution_prevented=False,
+        prevention_stage="OBSERVATION_ONLY",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main Hook Server Loop
 # ---------------------------------------------------------------------------
@@ -1835,6 +1877,7 @@ def main():
     )
     behavior_monitor = RuntimeBehaviorMonitor(
         on_alert=_on_runtime_behavior_alert,
+        on_ransomware_alert=_on_ransomware_alert,
     )
     runtime_telemetry = RuntimeTelemetryMonitor(
         on_alert=_on_runtime_correlation_alert,
@@ -1883,6 +1926,10 @@ Scanning attached devices (external USB/BT devices require explicit trust)...
     print(
         f"[*] Phase 3B Runtime Behavior active sources (observation-only): "
         f"fs={behavior_sources['fs']}, reg={behavior_sources['registry']}, net={behavior_sources['network']}",
+        flush=True,
+    )
+    print(
+        f"[*] Phase 4 Ransomware Detector active: {behavior_monitor.ransomware_detector is not None} (observation-only, multi-signal)",
         flush=True,
     )
     trust_monitor.start()
