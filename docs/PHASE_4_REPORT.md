@@ -54,7 +54,19 @@
 
 ---
 
-## 3. NOT MEASURED & Remaining Limitations
+## 3. Extreme SAST / DAST / Fuzz / Concurrency / Load Audit (`tests/test_phase4_sast_dast_load.py`)
+
+A dedicated adversarial audit uncovered and fixed **3 additional genuine defects**:
+
+1. **`>64 KB` Head-Padding Evasion Blind Spot (`measure_file_entropy_profile`):** Previously read only the first `64 KB`, so an `80 KB` zero header + `48 KB` encrypted tail yielded `whole=0.0, max=0.0`. Fixed with bounded **multi-region sampling** (still capped at `64 KB` total I/O: head `50%`, middle `25%`, tail `25%`). Verified: `whole=2.799, max=7.8345, ratio=0.25, mixed=True`.
+2. **Future-Skewed Timestamp Window Poisoning (`_is_valid_timestamp`):** A single bogus future timestamp (`ts=1e12`) previously stuck `self._ops[-1].ts` in the future and silently dropped all subsequent real events. Fixed by rejecting negative, non-finite, and absurdly future-skewed timestamps (`> time.time() + 300.0`) before entering `_ops` or `_dedupe_history`.
+3. **Trailing Dot/Space & Null-Byte Normalization:** Stripped trailing dots/spaces on extensions (`.LOCKED.` / `.zip.`) and embedded `\x00` bytes in paths before classification/hashing.
+
+*(Additional verified local results — **`7 run: 7 pass / 0 skip / 0 fail`**: `SAST` `0` violations / `0` hardcoded leaks / read-only `rb` opens; `1,000` randomized fuzz cases `0` crashes; `5,000`-op counter-drift torture drained back to `0` across all `8` ref-counted maps; `100` real Win32 benign disk ops `.zip`/`.png`/`.crdownload->.pdf`/`.pyc`/`.txt.locked` = `0` FP / `rw_ops=331` / `fs_ov=0`; `50,000` ops across `8` threads = `33,011 ev/s`, `p50=0.0291 ms`, `p95=0.0550 ms`, `p99=1.4932 ms`, `rss_delta=+4.84 MB`, `0` errors; **`30s` live host soak** with `6` watched dirs & `64 KB` entropy sampling = `rw_ops=11`, `rw_fp=0`, `beh_fp=0`, `fs_ov=0`, **`host_cpu=0.709%`**, **`rss_peak=+0.73 MB`**, **`rss_end=+0.07 MB`**.)*
+
+---
+
+## 4. NOT MEASURED & Remaining Limitations
 
 1. **No Real-World Ransomware Samples Executed:** All validations use harmless random-byte overwrites, synthetic event sequences, and disposable temp files (mandatory safety rule).
 2. **Direct File-Write PID Attribution on Windows:** `ReadDirectoryChangesW` does not expose which PID wrote a file; live Windows alerts honestly report `UNATTRIBUTED` or `TEMPORAL_CORRELATION` until/unless an elevated kernel ETW `Microsoft-Windows-Kernel-File` provider or driver is added in a future phase.

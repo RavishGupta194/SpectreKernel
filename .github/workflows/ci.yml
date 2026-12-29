@@ -43,6 +43,7 @@ jobs:
           python tests/test_phase3_sast_dast_load.py
           python tests/test_fp_regressions.py
           python tests/test_phase4_ransomware.py
+          python tests/test_phase4_sast_dast_load.py
 
       - name: Run Linux-oriented daemon & adversarial suites
         if: matrix.os == 'ubuntu-latest'

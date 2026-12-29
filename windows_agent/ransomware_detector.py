@@ -267,6 +267,8 @@ def measure_file_entropy_profile(
 ) -> Optional[EntropyProfile]:
     """
     Safely sample up to `max_bytes` from a local regular file for entropy profiling.
+    For files larger than `max_bytes`, reads head (50%), middle (25%), and tail (25%)
+    windows so >64 KB zero/plaintext header padding cannot hide encrypted payloads.
     Returns `None` if file disappeared, is a directory, or is unreadable.
     """
     if not file_path:
@@ -275,13 +277,28 @@ def measure_file_entropy_profile(
         st = os.stat(file_path)
         if not os.path.isfile(file_path) or st.st_size <= 0:
             return None
-        ext = os.path.splitext(file_path)[1].lower()
-        want_note_hash = (ext in NOTE_CANDIDATE_EXTS and st.st_size <= DEFAULT_NOTE_MAX_BYTES)
+        file_sz = int(st.st_size)
+        cap = max(1024, int(max_bytes))
+        ext = os.path.splitext(file_path)[1].strip().rstrip(". ").lower()
+        want_note_hash = (ext in NOTE_CANDIDATE_EXTS and file_sz <= DEFAULT_NOTE_MAX_BYTES)
         with open(file_path, "rb") as fh:
-            data = fh.read(max(1024, int(max_bytes)))
+            if file_sz <= cap:
+                data = fh.read(cap)
+            else:
+                head_sz = cap // 2
+                mid_sz = cap // 4
+                tail_sz = cap - head_sz - mid_sz
+                head = fh.read(head_sz)
+                mid_off = max(head_sz, (file_sz // 2) - (mid_sz // 2))
+                fh.seek(mid_off)
+                mid = fh.read(mid_sz)
+                tail_off = max(mid_off + len(mid), file_sz - tail_sz)
+                fh.seek(tail_off)
+                tail = fh.read(tail_sz)
+                data = head + mid + tail
         return measure_bytes_entropy_profile(
             data,
-            total_size_bytes=int(st.st_size),
+            total_size_bytes=file_sz,
             compute_note_hash=want_note_hash,
         )
     except OSError:
@@ -429,14 +446,24 @@ class RansomwareDetector:
         self.deduped_count: int = 0
         self.invalid_timestamp_dropped: int = 0
 
+    def _is_valid_timestamp(self, ts: float) -> bool:
+        try:
+            val = float(ts)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(val) or val < 0.0:
+            return False
+        # Reject absurd future-skewed timestamps so one bad event cannot poison the sliding window
+        return val <= (time.time() + 300.0)
+
     def record_device_arrival(self, arrival: DeviceArrivalEvent) -> None:
-        if not math.isfinite(float(arrival.ts)):
+        if not self._is_valid_timestamp(arrival.ts):
             return
         with self._lock:
             self._recent_arrivals.append(arrival)
 
     def record_process_spawn(self, spawn: ProcessSpawnEvent) -> None:
-        if not math.isfinite(float(spawn.ts)):
+        if not self._is_valid_timestamp(spawn.ts):
             return
         with self._lock:
             self._recent_spawns.append(spawn)
@@ -444,7 +471,7 @@ class RansomwareDetector:
     def record_tamper_indicator(self, ts: Optional[float] = None, indicator: str = "shadow_copy_tamper") -> None:
         """Record an independent recovery/shadow-copy tamper event (e.g., vssadmin/wbadmin/bcdedit)."""
         ev_ts = float(ts if ts is not None else time.time())
-        if not math.isfinite(ev_ts):
+        if not self._is_valid_timestamp(ev_ts):
             return
         _ = indicator
         with self._lock:
@@ -733,19 +760,21 @@ class RansomwareDetector:
         signals, and emit an observation-only `RansomwareAssessment` when multi-signal
         thresholds are met.
         """
-        ev_ts = float(ts)
-        if not math.isfinite(ev_ts):
+        if not self._is_valid_timestamp(ts):
             with self._lock:
                 self.invalid_timestamp_dropped += 1
             return None
+        ev_ts = float(ts)
 
-        act_up = (action or "").upper()
-        ext_b = (ext_before or "").lower()
-        ext_a = (ext_after or os.path.splitext(path)[1] or "").lower()
-        path_norm = (path or "").replace("\\", "/").lower()
+        act_up = (action or "").strip().upper()
+        path_clean = (path or "").replace("\x00", "").strip()
+        prev_clean = (prev_path or "").replace("\x00", "").strip()
+        ext_b = (ext_before or "").strip().rstrip(". ").lower()
+        ext_a = (ext_after or os.path.splitext(path_clean)[1] or "").strip().rstrip(". ").lower()
+        path_norm = path_clean.replace("\\", "/").lower()
         dir_norm = path_norm.rsplit("/", 1)[0] if "/" in path_norm else ""
         path_hash = _sha256_short(path_norm)
-        prev_path_hash = _sha256_short((prev_path or "").replace("\\", "/").lower()) if prev_path else ""
+        prev_path_hash = _sha256_short(prev_clean.replace("\\", "/").lower()) if prev_clean else ""
         dir_hash = _sha256_short(dir_norm)
 
         is_delete = (act_up == "DELETED")
