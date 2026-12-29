@@ -570,8 +570,8 @@ class RansomwareDetector:
         """
         if direct_pid > 0 or direct_image:
             img = normalize_image_name(direct_image)
-            exe_low = (direct_exe_path or "").replace("/", "\\").lower()
-            is_temp_bin = any(tok in exe_low for tok in ("\\appdata\\local\\temp\\", "\\users\\public\\", "\\downloads\\", "/tmp/"))
+            exe_low = (direct_exe_path or "").replace("\\", "/").lower()
+            is_temp_bin = any(tok in exe_low for tok in ("/appdata/local/temp/", "/users/public/", "/downloads/", "/tmp/"))
             if is_temp_bin:
                 return 1.0, int(direct_pid), img, "DIRECT"
             if img in ELEVATED_RISK_IMAGES:
@@ -742,10 +742,10 @@ class RansomwareDetector:
         act_up = (action or "").upper()
         ext_b = (ext_before or "").lower()
         ext_a = (ext_after or os.path.splitext(path)[1] or "").lower()
-        path_norm = (path or "").replace("/", "\\").lower()
-        dir_norm = os.path.dirname(path_norm)
+        path_norm = (path or "").replace("\\", "/").lower()
+        dir_norm = path_norm.rsplit("/", 1)[0] if "/" in path_norm else ""
         path_hash = _sha256_short(path_norm)
-        prev_path_hash = _sha256_short((prev_path or "").replace("/", "\\").lower()) if prev_path else ""
+        prev_path_hash = _sha256_short((prev_path or "").replace("\\", "/").lower()) if prev_path else ""
         dir_hash = _sha256_short(dir_norm)
 
         is_delete = (act_up == "DELETED")
